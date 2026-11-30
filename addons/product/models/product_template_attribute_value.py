@@ -54,7 +54,7 @@ class ProductTemplateAttributeValue(models.Model):
         relation='product_template_attribute_excluded_value_ids_rel',
         column1='product_template_attribute_value_id',
         column2='excluded_product_template_attribute_value_id',
-        domain="[('product_tmpl_id', '=', product_tmpl_id), ('attribute_line_id', '!=', attribute_line_id), ('ptav_active', '=', True)]",
+        ui_domain="[('product_tmpl_id', '=', product_tmpl_id), ('attribute_line_id', '!=', attribute_line_id), ('ptav_active', '=', True)]",
     )
 
     # related fields: product template and product attribute
@@ -161,8 +161,9 @@ class ProductTemplateAttributeValue(models.Model):
         (on a variant that can't be deleted, on a sales order line, ...).
         """
         # Directly remove the values from the variants for lines that had single
-        # value (counting also the values that are archived).
-        single_values = self.filtered(lambda ptav: len(ptav.attribute_line_id.product_template_value_ids) == 1)
+        # value (ignoring the archived values that are on no variant, even
+        # archived, as otherwise the last variant and its template get deleted).
+        single_values = self.filtered(lambda ptav: ptav._are_other_values_of_line_archived_and_unused())
         for ptav in single_values:
             ptav.ptav_product_variant_ids.write({
                 'product_template_attribute_value_ids': [Command.unlink(ptav.id)],
@@ -219,6 +220,17 @@ class ProductTemplateAttributeValue(models.Model):
         """
         only_active = all(ptav.ptav_active for ptav in self)
         return self.filtered(lambda ptav: not ptav._is_from_single_value_line(only_active))
+
+    def _are_other_values_of_line_archived_and_unused(self):
+        """Return whether the other values of the line of `self` are all
+        archived and on no variant, including the archived variants.
+        """
+        self.ensure_one()
+        other_values = self.attribute_line_id.product_template_value_ids - self
+        return not (
+            other_values._only_active()
+            or other_values.with_context(active_test=False).ptav_product_variant_ids
+        )
 
     def _is_from_single_value_line(self, only_active=True):
         """Return whether `self` is from a single value line, counting also

@@ -1,8 +1,19 @@
+import { useSearchHighlight } from "@mail/core/common/message_search_plugin";
 import { PollVotesPanel } from "@mail/core/common/poll_votes_panel";
 import { computedUntilStale } from "@mail/utils/common/signal";
 
-import { Component, proxy, signal, types, useProps } from "@odoo/owl";
+import {
+    Component,
+    onMounted,
+    onPatched,
+    proxy,
+    signal,
+    types,
+    useEffect,
+    useProps,
+} from "@odoo/owl";
 
+import { hasTouch } from "@web/core/browser/feature_detection";
 import { _t } from "@web/core/l10n/translation";
 import { useService } from "@web/core/utils/hooks";
 
@@ -17,13 +28,28 @@ export class Poll extends Component {
         this.props = useProps({
             poll: types.instanceOf(this.store["mail.poll"]),
         });
+        this.maybeHighlight = useSearchHighlight();
         /** @type {import("@odoo/owl").Signal<Element>} */
         this.rootRef = signal();
         this.state = proxy({
             isShowingResults: false,
             selectedOptionIds: new Set(),
+            truncatedOptionIds: new Set(),
             voting: false,
         });
+        if (hasTouch()) {
+            onMounted(() => this.updateTruncatedOptionIds());
+            onPatched(() => this.updateTruncatedOptionIds());
+            useEffect(() => {
+                const el = this.rootRef();
+                if (!el) {
+                    return;
+                }
+                const observer = new ResizeObserver(() => this.updateTruncatedOptionIds());
+                observer.observe(el);
+                return () => observer.disconnect();
+            });
+        }
         this.remainingTime = computedUntilStale(
             () => {
                 const endDt = this.props.poll.poll_end_dt;
@@ -124,5 +150,18 @@ export class Poll extends Component {
 
     percentageAttStyle(option) {
         return this.isShowingResults ? `background-size: ${option.vote_percentage}%;` : "";
+    }
+
+    updateTruncatedOptionIds() {
+        const ids = new Set();
+        for (const el of this.rootRef().querySelectorAll("[data-option-id]")) {
+            if (el.scrollWidth > el.clientWidth) {
+                ids.add(Number(el.dataset.optionId));
+            }
+        }
+        const current = this.state.truncatedOptionIds;
+        if (ids.size !== current.size || [...ids].some((id) => !current.has(id))) {
+            this.state.truncatedOptionIds = ids;
+        }
     }
 }

@@ -1,13 +1,8 @@
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { selectElements } from "@html_editor/utils/dom_traversal";
 import { isEmptyBlock } from "@html_editor/utils/dom_info";
 import { withSequence } from "@html_editor/utils/resource";
 import { _t } from "@web/core/l10n/translation";
-
-/**
- * @typedef { Object } SetupEditorShared
- * @property { SetupEditorPlugin['getSavableAreas'] } getSavableAreas
- */
 
 /**
  * @typedef {(() => void | true)[]} after_setup_editor_overrides
@@ -18,17 +13,13 @@ import { _t } from "@web/core/l10n/translation";
 
 export class SetupEditorPlugin extends Plugin {
     static id = "setup_editor_plugin";
-    static shared = ["getSavableAreas"];
+    static shared = shared(["getSavableAreas"]);
     /** @type {import("plugins").BuilderResources} */
     resources = {
         clean_for_save_processors: this.cleanForSave.bind(this),
         closest_savable_providers: withSequence(10, (el) => el.closest(".o_savable")),
         savable_selectors: "[data-oe-model]",
-        is_node_removable_predicates: (node) => {
-            if (node.classList?.contains("o_savable")) {
-                return false;
-            }
-        },
+        properties: { predicate: ".o_savable", removable: false },
         on_removed_handlers: this.cleanupEmptyStructures.bind(this),
     };
 

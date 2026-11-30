@@ -2,7 +2,6 @@ import { expect, test } from "@odoo/hoot";
 import { animationFrame, waitFor, queryAll, queryOne } from "@odoo/hoot-dom";
 import { advanceTime } from "@odoo/hoot-mock";
 import { contains } from "@web/../tests/web_test_helpers";
-import { patch } from "@web/core/utils/patch";
 import {
     setupAndMountPosApp,
     createAttribute,
@@ -86,7 +85,7 @@ test("test_combo_variant_mix: combo with variant and no_variant attributes", asy
         name: "Test Combo",
         combo_item_ids: [comboItemSmall, comboItemLarge],
         base_price: 20,
-        qty_free: 1,
+        included_qty: 1,
         qty_max: 1,
         is_upsell: false,
         sequence: 1,
@@ -234,7 +233,7 @@ test("test_convert_orderlines_to_combo: convert orderlines to combo and break", 
         name: "S Third",
         combo_item_ids: [sci3],
         base_price: 10,
-        qty_free: 1,
+        included_qty: 1,
         qty_max: 1,
         is_upsell: false,
         sequence: 3,
@@ -841,7 +840,7 @@ test("test_convert_orderlines_to_combo_with_same_product: same product with diff
         name: "Desk Accessories Combo",
         combo_item_ids: [comboItem],
         base_price: 10,
-        qty_free: 1,
+        included_qty: 1,
         qty_max: 2,
         is_upsell: false,
         sequence: 3,
@@ -883,7 +882,6 @@ test("test_convert_orderlines_to_combo_with_same_product: same product with diff
 
 test("ProductComboPriceButtonDisabled: price numpad button is disabled for combo lines", async () => {
     const store = await setupAndMountPosApp({ use_pricelist: false });
-    patch(store.accessRight, { disablePriceButton: true });
 
     createComboSetup(store, {
         id: 8400,

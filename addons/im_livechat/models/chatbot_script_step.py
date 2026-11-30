@@ -35,7 +35,7 @@ class ChatbotScriptStep(models.Model):
         'chatbot.script.answer', 'script_step_id',
         copy=True, string='Answers')
     triggering_answer_ids = fields.Many2many(
-        'chatbot.script.answer', domain="[('script_step_id.sequence', '<', sequence), ('script_step_id.chatbot_script_id', '=', chatbot_script_id)]",
+        'chatbot.script.answer', ui_domain="[('script_step_id.sequence', '<', sequence), ('script_step_id.chatbot_script_id', '=', chatbot_script_id)]",
         compute='_compute_triggering_answer_ids', readonly=False, store=True,
         copy=False,  # copied manually, see chatbot.script#copy
         string='Only If', help='Show this step only if all of these answers have been selected.')
@@ -327,12 +327,7 @@ class ChatbotScriptStep(models.Model):
             except UserError:
                 raise ValidationError(self.env._("'%s' is not a valid phone number.", user_text_answer))
 
-        if self.step_type in [
-            "question_email",
-            "question_phone",
-            "free_input_single",
-            "free_input_multi",
-        ]:
+        if self.step_type in ["question_email", "question_phone"]:
             chatbot_message = self.env['chatbot.message'].search([
                 ('discuss_channel_id', '=', discuss_channel.id),
                 ('script_step_id', '=', self.id),
@@ -363,5 +358,5 @@ class ChatbotScriptStep(models.Model):
 
     def _store_script_step_fields(self, res: Store.FieldList):
         res.many("answer_ids", "_store_script_answer_fields")
-        res.attr("is_last", lambda step: step._is_last_step())
+        res.attr("is_last", lambda step: step._is_last_step(), version=False)
         res.extend(["message", "step_type"])

@@ -7,7 +7,7 @@ import { rpc, ConnectionLostError } from "@web/core/network/rpc";
 import { registry } from "@web/core/registry";
 import { formatFloatTime, formatDateTime } from "@web/views/fields/formatters";
 import { getPropertyFieldInfo } from "@web/views/fields/field";
-import { useService } from "@web/core/utils/hooks";
+import { useBus, useService } from "@web/core/utils/hooks";
 import { _t } from "@web/core/l10n/translation";
 import { Record } from "@web/model/record";
 import { usePopover } from "@web/core/popover/popover_hook";
@@ -15,6 +15,7 @@ import { useSubEnv } from "@web/owl2/utils";
 import { AttendanceInlineForm } from "@hr_attendance/components/attendance_inline_form/attendance_inline_form";
 import { AttendanceVideoStream } from "@hr_attendance/components/attendance_video_stream/attendance_video_stream";
 import { LazySessionPlugin } from "@web/webclient/lazy_session_plugin";
+import { GlobalBusPlugin } from "@web/core/global_bus_plugin";
 
 const { DateTime } = luxon;
 
@@ -34,6 +35,7 @@ export class ActivityMenu extends Component {
 
     setup() {
         this.ui = useService("ui");
+        this.action = useService("action");
         this.lazySession = usePlugin(LazySessionPlugin);
         this.notification = useService("notification");
         this.dialogService = useService("dialog");
@@ -62,11 +64,14 @@ export class ActivityMenu extends Component {
             activeAttendance: null,
             attendanceReviewExpanded: false,
             editingAttendanceId: null,
+            gettingPosition: false,
         });
 
         this.cameraCapture = null;
         this.attendanceRecord = null;
         this.dropdown = useDropdownState();
+        // opened by the Attendances app of the users who do not manage attendances
+        useBus(this.env.bus, "HR_ATTENDANCE:OPEN_SYSTRAY", () => this.dropdown.open());
 
         onWillStart(() => {
             this.lazySession.getValue("attendance_check_in_ability", (hasAbility) => {
@@ -147,8 +152,6 @@ export class ActivityMenu extends Component {
                     numeric: true,
                     unit: "minutes",
                 }),
-                timeTypeAbbr: att.wet_display_code || '',
-                timeTypeColor: att.wet_color ?? 0,
             };
         });
         const checkIn = deserializeDateTime(attendance.check_in);
@@ -171,6 +174,11 @@ export class ActivityMenu extends Component {
             }),
             sessions,
         };
+    }
+
+    async openMyAttendances() {
+        this.dropdown.close();
+        await this.action.doAction("hr_attendance.hr_attendance_my_action", { clearBreadcrumbs: true });
     }
 
     get todayDateLabel() {
@@ -380,7 +388,7 @@ export class ActivityMenu extends Component {
                 throw error;
             }
         } finally {
-            this._attendanceInProgress = false;
+            this.state.gettingPosition = false;
         }
     }
 
@@ -391,7 +399,7 @@ export class ActivityMenu extends Component {
             ),
             confirmLabel: _t("Proceed Anyway"),
             confirm: async () => await this.checking({ checkInImage }),
-            cancel: () => { this._attendanceInProgress = false; },
+            cancel: () => { this.state.gettingPosition = false; },
         });
     }
 
@@ -400,20 +408,20 @@ export class ActivityMenu extends Component {
     }
 
     async signInOut() {
-        if (this._attendanceInProgress) {
+        if (this.state.gettingPosition) {
             return;
         }
-        this._attendanceInProgress = true;
+        this.state.gettingPosition = true;
         const attendanceWasCheckedIn = this.state.checkedIn;
         if (this.attendanceRecord?.dirty) {
             if (!(await this.saveAttendanceRecord())) {
-                this._attendanceInProgress = false;
+                this.state.gettingPosition = false;
                 return;
             }
             if (attendanceWasCheckedIn && !this.state.checkedIn) {
                 this._stopInlineEdit();
                 this.dropdown.close();
-                this._attendanceInProgress = false;
+                this.state.gettingPosition = false;
                 return;
             }
         }
@@ -443,6 +451,27 @@ export class ActivityMenu extends Component {
         }
     }
 }
+
+/**
+ * Home of the Attendances app for the users who do not manage attendances: their attendances
+ * on desktop, where the systray stays at hand in the top bar; on small screens, the check
+ * in/out panel of the systray over the current screen (a bottom sheet on touch devices).
+ */
+function openAttendanceHome() {
+    const action = useService("action");
+    const ui = useService("ui");
+    const bus = usePlugin(GlobalBusPlugin).bus;
+    if (!ui.isSmall) {
+        return "hr_attendance.hr_attendance_my_action";
+    }
+    bus.trigger("HR_ATTENDANCE:OPEN_SYSTRAY");
+    if (!action.currentController) {
+        // nothing on screen yet (the app was opened at loading): show the attendances below the panel
+        return "hr_attendance.hr_attendance_my_action";
+    }
+}
+
+registry.category("actions").add("hr_attendance_my_attendance", openAttendanceHome);
 
 export const systrayAttendance = {
     Component: ActivityMenu,

@@ -2,12 +2,14 @@ import { DiscussAvatar } from "@mail/core/common/discuss_avatar";
 import { ActionPanel } from "@mail/discuss/core/common/action_panel";
 import { ChannelActionDialog } from "@mail/discuss/core/common/channel_action_dialog";
 
-import { Component, onWillStart, proxy, signal, t, useProps } from "@odoo/owl";
+import { Component, onWillStart, proxy, signal, t, usePlugin, useProps } from "@odoo/owl";
 
 import { useSequential } from "@mail/utils/common/hooks";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { _t } from "@web/core/l10n/translation";
 import { useAutofocus, useService } from "@web/core/utils/hooks";
+import { ORM } from "@web/core/orm_plugin";
 import { useDebounced } from "@web/core/utils/timing";
 
 /**
@@ -30,6 +32,8 @@ export function openChannelInvitationDialog(env, channel) {
 }
 
 export class ChannelInvitation extends Component {
+    /** @see PanelDefinition: small content, shown in a popover by a place with a large panel */
+    static compact = true;
     static components = { ActionPanel, DiscussAvatar };
     static template = "discuss.ChannelInvitation";
 
@@ -37,7 +41,8 @@ export class ChannelInvitation extends Component {
 
     setup() {
         super.setup();
-        this.orm = useService("orm");
+        this.ancestors = useAncestors();
+        this.orm = usePlugin(ORM);
         this.store = useService("mail.store");
         this.props = useProps({
             channel: t.instanceOf(this.store["discuss.channel"]).optional(),
@@ -52,8 +57,6 @@ export class ChannelInvitation extends Component {
                 .optional(),
         });
         this.rtc = useService("discuss.rtc");
-        this.notification = useService("notification");
-        this.suggestionService = useService("mail.suggestion");
         this.sequential = useSequential();
         this.state = proxy({
             hasPendingRequest: false,
@@ -154,7 +157,7 @@ export class ChannelInvitation extends Component {
         const selectablePartners = results.partner_ids.map((id) =>
             this.store["res.partner"].get(id)
         );
-        this.selectablePartners = this.suggestionService.sortPartnerSuggestions(
+        this.selectablePartners = this.store.sortPartnerSuggestions(
             selectablePartners,
             this.searchStr,
             this.props.channel?.thread
@@ -233,12 +236,16 @@ export class ChannelInvitation extends Component {
             this.props.close?.();
             return;
         }
-        let channelId = this.props.channel.id;
         if (this.props.channel?.channel_type === "chat") {
+            const hadActiveCall = this.rtc.channel
+                ? this.rtc.channel.eq(this.props.channel)
+                : this.props.channel.rtc_session_ids.length > 0;
+            const wasFullscreen = this.rtc.isFullscreen;
             const partnerIds = this.selectedPartners.map((partner) => partner.id);
             if (this.props.channel.correspondent?.partner_id) {
                 partnerIds.unshift(this.props.channel.correspondent.partner_id.id);
             }
+            let channel = null;
             if (this.state.selectedEmails.length) {
                 const users_to = [
                     ...new Set([
@@ -250,14 +257,31 @@ export class ChannelInvitation extends Component {
                             .filter(Boolean),
                     ]),
                 ];
-                const group = await this.store.createGroupChat({ users_to });
-                channelId = group.id;
+                channel = await this.store.createGroupChat({ users_to });
+                await this.store.fetchStoreData("/discuss/channel/add_members", {
+                    channel_id: channel.id,
+                    emails: this.state.selectedEmails,
+                });
             } else {
-                await this.store.startChat(partnerIds);
+                channel = await this.store.startChat(partnerIds);
+            }
+            if (hadActiveCall) {
+                const wasDeaf = this.rtc.selfSession?.is_deaf;
+                this.rtc
+                    .toggleCall(channel, {
+                        camera: this.rtc.selfSession?.is_camera_on,
+                        audio: !this.rtc.selfSession?.is_muted,
+                        fullscreen: wasFullscreen,
+                    })
+                    .then(() => {
+                        if (wasDeaf) {
+                            this.rtc.deafen();
+                        }
+                    });
             }
         } else if (this.selectedPartners.length || this.state.selectedEmails.length) {
             await this.store.fetchStoreData("/discuss/channel/add_members", {
-                channel_id: channelId,
+                channel_id: this.props.channel.id,
                 partner_ids: this.selectedPartners.map((partner) => partner.id),
                 emails: this.state.selectedEmails,
                 invite_to_rtc_call: this.rtc.localChannel?.eq(this.props.channel),

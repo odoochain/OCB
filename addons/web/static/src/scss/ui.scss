@@ -17,7 +17,11 @@
     opacity: $btn-disabled-opacity;
 
     .o_btn_loading_spinner {
-        @include o-position-absolute(-1px, -1px, -1px, -1px);
+        position: absolute;
+        top: -1px;
+        left: -1px;
+        bottom: -1px;
+        right: -1px;
         z-index: 1;
         display: grid;
         place-content: center;
@@ -31,7 +35,7 @@
     overflow: auto;
     background-clip: border-box;
 
-    &:not(.o-hb-select-dropdown) {
+    &:not(.o_hb_select_dropdown) {
         scrollbar-width: thin;
     }
 }
@@ -184,6 +188,11 @@ span.o_force_ltr {
 // Chess-like background
 .o_preview_alpha_background {
     @extend %o-preview-alpha-background;
+}
+
+// Number inputs without arrows
+.o_input_number_no_arrows {
+    @include o-input-number-no-arrows();
 }
 
 // touch display property +²

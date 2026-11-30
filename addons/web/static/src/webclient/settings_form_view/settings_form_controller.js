@@ -7,6 +7,7 @@ import { formView } from "@web/views/form/form_view";
 import { SettingsConfirmationDialog } from "./settings_confirmation_dialog";
 import { SettingsFormRenderer } from "./settings_form_renderer";
 import { normalize } from "@web/core/l10n/utils";
+import { rpcBus } from "@web/core/network/rpc";
 import { useDebounced } from "@web/core/utils/timing";
 import { useSearchBarToggler } from "@web/search/search_bar/search_bar_toggler";
 import { useViewButtonHandler } from "@web/views/view_button/view_button_hook";
@@ -83,7 +84,7 @@ export class SettingsFormController extends formView.Controller {
         onPatched(removeLocalStateGetter);
 
         this.searchBarToggler = useSearchBarToggler();
-        if (this.searchState.value) {
+        if (this.searchState.value && !this.searchBarToggler.state.showSearchBar) {
             this.searchBarToggler.props.toggleSearchBar();
         }
         this.initialApp = "module" in this.props.context ? this.props.context.module : "";
@@ -147,6 +148,7 @@ export class SettingsFormController extends formView.Controller {
 
     async save() {
         sessionStorage.setItem("settings_search", this.searchText);
+        rpcBus.trigger("CLEAR-CACHES");
         await this.handleViewButton({
             clickParams: {
                 name: "execute",

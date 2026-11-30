@@ -89,7 +89,7 @@ class MrpProduction(models.Model):
 
     product_id = fields.Many2one(
         'product.product', 'Product',
-        domain="[('type', '=', 'consu')]",
+        ui_domain="[('type', '=', 'consu')]",
         compute='_compute_product_id', store=True, copy=True, precompute=True,
         readonly=False, required=True, index=True, check_company=True)
     product_name = fields.Char(compute='_compute_product_name')  # technical: used in views only
@@ -103,7 +103,7 @@ class MrpProduction(models.Model):
         'product.template.attribute.value',
         'template_attribute_value_mrp_production_rel',
         'production_id', 'template_attribute_value_id',
-        domain="""[
+        ui_domain="""[
             '&',
                 ('attribute_line_id', 'in', valid_product_template_attribute_line_ids),
                 ('attribute_id.create_variant', '=', 'no_variant')]""",
@@ -119,24 +119,24 @@ class MrpProduction(models.Model):
         compute='_compute_product_qty', store=True, copy=True)
     allowed_uom_ids = fields.Many2many('uom.uom', compute='_compute_allowed_uom_ids')
     uom_id = fields.Many2one(
-        'uom.uom', 'Unit', domain="[('id', 'in', allowed_uom_ids)]",
+        'uom.uom', 'Unit', ui_domain="[('id', 'in', allowed_uom_ids)]",
         readonly=False, required=True, compute='_compute_uom_id', store=True, copy=True, precompute=True)
     lot_producing_ids = fields.Many2many(
         'stock.lot', string='Lot/Serial Number', copy=False,
-        domain="[('product_id', '=', product_id)]", check_company=True)
+        ui_domain="[('product_id', '=', product_id)]", check_company=True)
     qty_producing = fields.Float(string="Quantity Producing", digits='Product Unit', copy=False)
     product_uom_qty = fields.Float(string='Total Quantity', compute='_compute_product_uom_qty', store=True)
     picking_type_id = fields.Many2one(
         'stock.picking.type', 'Operation Type', copy=True, readonly=False,
         compute='_compute_picking_type_id', store=True, precompute=True,
-        domain="[('code', '=', 'mrp_operation')]",
+        ui_domain="[('code', '=', 'mrp_operation')]",
         required=True, check_company=True, index=True)
     use_create_components_lots = fields.Boolean(related='picking_type_id.use_create_components_lots')
     location_src_id = fields.Many2one(
         'stock.location', 'Components Location',
         compute='_compute_location_src_id', store=True, check_company=True,
         readonly=False, required=True, precompute=True, index=True,
-        domain="[('usage','=','internal')]",
+        ui_domain="[('usage','=','internal')]",
         help="Location where the system will look for components.")
     # this field was added to be passed a default in view for manual raw moves
     warehouse_id = fields.Many2one(related='location_src_id.warehouse_id')
@@ -144,7 +144,7 @@ class MrpProduction(models.Model):
         'stock.location', 'Finished Products Location',
         compute='_compute_location_dest_id', store=True, check_company=True,
         readonly=False, required=True, precompute=True,
-        domain="[('usage','=','internal')]",
+        ui_domain="[('usage','=','internal')]",
         help="Location where the system will stock the finished products.")
     forecasted_location_id = fields.Many2one('stock.location', 'Forecasted Location', help='Location used in the computation of the forecast.')
     date_deadline = fields.Datetime(
@@ -164,7 +164,7 @@ class MrpProduction(models.Model):
 
     bom_id = fields.Many2one(
         'mrp.bom', 'Bill of Material', readonly=False,
-        domain="""[
+        ui_domain="""[
         '&',
             '|',
                 ('company_id', '=', False),
@@ -258,7 +258,6 @@ class MrpProduction(models.Model):
     is_locked = fields.Boolean('Is Locked', default=_get_default_is_locked, copy=False)
     is_planned = fields.Boolean('Its Operations are Planned', compute="_compute_is_planned", store=True)
 
-    show_final_lots = fields.Boolean('Show Final Lots', compute='_compute_show_lots')
     production_location_id = fields.Many2one('stock.location', "Production Location", compute="_compute_production_location", store=True)
     picking_ids = fields.Many2many('stock.picking', compute='_compute_picking_ids', string='Picking associated to this manufacturing order')
     delivery_count = fields.Integer(string='Delivery Orders', compute='_compute_picking_ids')
@@ -349,8 +348,8 @@ class MrpProduction(models.Model):
             ('code', '=', 'mrp_operation'),
             ('warehouse_id.company_id', 'in', self.company_id.ids),
         ]
-        picking_types = self.env['stock.picking.type'].search_read(domain, ['company_id'], load=False, limit=1)
-        picking_type_by_company = {pt['company_id']: pt['id'] for pt in picking_types}
+        picking_types = self.env['stock.picking.type'].search_fetch(domain, ['company_id'], limit=1)
+        picking_type_by_company = {pt.company_id.id: pt.id for pt in picking_types}
         default_picking_type_id = self.env.context.get('default_picking_type_id')
         default_picking_type = default_picking_type_id and self.env['stock.picking.type'].browse(default_picking_type_id)
         if not default_picking_type:
@@ -575,11 +574,6 @@ class MrpProduction(models.Model):
             prod_loc = production.product_id.with_company(production.company_id).property_stock_production
             comp_locs = location_by_company.get(production.company_id.id)
             production.production_location_id = prod_loc or (comp_locs and comp_locs[0])
-
-    @api.depends('product_id.tracking')
-    def _compute_show_lots(self):
-        for production in self:
-            production.show_final_lots = production.product_id.tracking in ['lot', 'serial']
 
     @api.depends('state')
     def _compute_validate_button_style(self):
@@ -1061,6 +1055,17 @@ class MrpProduction(models.Model):
             if record.product_tracking == 'lot' and len(record.lot_producing_ids) > 1:
                 raise UserError(_("You cannot set more than 1 lot"))
 
+    @api.constrains('date_finished', 'date_start')
+    def _check_date_finished_not_future(self):
+        today = fields.Date.context_today(self)
+        for production in self:
+            if production.state != 'done' or not production.date_finished:
+                continue
+            if (
+                fields.Date.context_today(production, timestamp=production.date_finished) > today
+            ):
+                raise ValidationError(_("The end date cannot be set in the future."))
+
     def write(self, vals):
         if 'product_id' in vals and self.state != 'draft':
             vals.pop('product_id')
@@ -1116,18 +1121,22 @@ class MrpProduction(models.Model):
             to_update = self.filtered(lambda p: p.state == 'done')
             to_update._track_add({production.id: {'date_finished': production.date_finished} for production in to_update})
 
+        confirmed_productions = self.filtered(lambda p: p.state == 'confirmed') if 'date_start' in vals else self.env['mrp.production']
         res = super(MrpProduction, self).write(vals)
 
         for production in self:
             if 'date_start' in vals and not self.env.context.get('force_date', False):
                 if production.state in ['done', 'cancel']:
                     raise UserError(_('You cannot move a manufacturing order once it is cancelled or done.'))
-                if production.is_planned and vals.get('state') != 'progress':
+                if production.is_planned and vals.get('state') != 'progress' and not (production in confirmed_productions and production.state == 'progress'):
                     production._unplan_workorders()
             if vals.get('date_start'):
                 production.move_raw_ids.write({'date': production.date_start, 'date_deadline': production.date_start})
             if vals.get('date_finished'):
+                if production.state == 'done' and production.date_start and production.date_finished < production.date_start:
+                    production.with_context(force_date=True).date_start = production.date_finished
                 production.move_finished_ids.write({'date': production.date_finished})
+                production.move_raw_ids.write({'date': production.date_finished, 'date_deadline': production.date_finished})
             if any(field in ['move_raw_ids', 'move_finished_ids', 'workorder_ids'] for field in vals) and production.state != 'draft':
                 production.with_context(no_procurement=True)._autoconfirm_production()
                 if production in production_to_replan:
@@ -1203,10 +1212,11 @@ class MrpProduction(models.Model):
 
     def unlink(self):
         self.action_cancel()
-        workorders_to_delete = self.workorder_ids.filtered(lambda wo: wo.state != 'done')
-        if workorders_to_delete:
-            workorders_to_delete.unlink()
-        return super(MrpProduction, self).unlink()
+        return super().unlink()
+
+    def _delete_extra(self):
+        yield from super()._delete_extra()
+        yield self.workorder_ids.filtered(lambda wo: wo.state != 'done')
 
     @api.ondelete(at_uninstall=True)
     def _unlink_if_not_done(self):
@@ -1447,12 +1457,11 @@ class MrpProduction(models.Model):
                 if bom_line.child_bom_id and bom_line.child_bom_id.type == 'phantom' or\
                         bom_line.product_id.type != 'consu':
                     continue
-                operation = bom_line.operation_id.id or line_data['parent_line'] and line_data['parent_line'].operation_id.id
                 moves.append(production._get_move_raw_values(
                     bom_line.product_id,
                     line_data['qty'],
                     bom_line.uom_id,
-                    operation,
+                    line_data['operation'].id,
                     bom_line
                 ))
         return moves
@@ -1943,7 +1952,7 @@ class MrpProduction(models.Model):
                     expected_qty = line.uom_id._compute_quantity(
                         line.product_qty * bom_factors[line.bom_id.id], move.uom_id)
                 picked_qty = sum(ml.uom_id._compute_quantity(ml.quantity, move.uom_id, round=False)
-                    for ml in move.move_line_ids)
+                    for ml in move.move_line_ids if ml.picked or not move._should_bypass_set_qty_producing())
                 if move.uom_id.compare(picked_qty, expected_qty):
                     issues.append((order, move.product_id, move.uom_id, move, picked_qty, expected_qty))
             # Once we've matched every orphaned BoM line we could match with orphaned moves, we consider
@@ -2062,18 +2071,15 @@ class MrpProduction(models.Model):
         return True
 
     def _post_inventory(self, cancel_backorder=False):
-        moves_to_do, moves_not_to_do, moves_to_cancel = OrderedSet(), OrderedSet(), OrderedSet()
-        for move in self.move_raw_ids:
-            if move.state == 'done':
-                moves_not_to_do.add(move.id)
-            elif not move.picked:
-                moves_to_cancel.add(move.id)
-            elif move.state != 'cancel':
-                moves_to_do.add(move.id)
+        moves_not_to_do, moves_to_cancel, moves_to_do, _canceled_moves = self.move_raw_ids.partitioned(
+            lambda move: move.state == 'done',
+            lambda move: not move.picked,
+            lambda move: move.state != 'cancel',
+        )
 
-        self.with_context(skip_mo_check=True).env['stock.move'].browse(moves_to_do)._action_done(cancel_backorder=cancel_backorder)
-        self.with_context(skip_mo_check=True).env['stock.move'].browse(moves_to_cancel)._action_cancel()
-        moves_to_do = self.move_raw_ids.filtered(lambda x: x.state == 'done') - self.env['stock.move'].browse(moves_not_to_do)
+        moves_to_do.with_context(skip_mo_check=True)._action_done(cancel_backorder=cancel_backorder)
+        moves_to_cancel.with_context(skip_mo_check=True)._action_cancel()
+        moves_to_do = self.move_raw_ids.filtered(lambda x: x.state == 'done') - moves_not_to_do
         # Create a dict to avoid calling filtered inside for loops.
         moves_to_do_by_order = defaultdict(lambda: self.env['stock.move'], [
             (key, self.env['stock.move'].concat(values))
@@ -2081,6 +2087,11 @@ class MrpProduction(models.Model):
         ])
         for order in self:
             finish_moves = order.move_finished_ids.filtered(lambda m: m.product_id == order.product_id and m.state not in ('done', 'cancel'))
+            # Total finished demand: in sync it equals the quantity to produce, so distributing
+            # the produced qty by each finished move's share of it reproduces the former behaviour
+            # while staying correct when a quantity change left a finished move's demand out of
+            # sync with product_qty.
+            total_finished_qty = sum(finish_moves.mapped('product_uom_qty'))
             # the finish move can already be completed by the workorder.
             for move in finish_moves:
                 if move.product_id.tracking in ['lot', 'serial'] and (
@@ -2092,7 +2103,9 @@ class MrpProduction(models.Model):
                     lines_without_lot = move.move_line_ids.filtered(lambda ml: not ml.lot_id and not ml.lot_name)
                     lines_without_lot.lot_id = order.lot_producing_ids[:1]
                 # Distribute the produced qty across the finished moves (there can be several, exemple: after a split/merge)
-                move.quantity = order.uom_id.round((order.qty_producing - order.qty_produced) * move.unit_factor, rounding_method='HALF-UP')
+                move.quantity = order.uom_id.round(
+                    (order.qty_producing - order.qty_produced) * move.product_uom_qty / (total_finished_qty or 1),
+                    rounding_method='HALF-UP')
                 extra_vals = order._prepare_finished_extra_vals()
                 if extra_vals:
                     move.move_line_ids.write(extra_vals)
@@ -2414,7 +2427,7 @@ class MrpProduction(models.Model):
 
         self.workorder_ids.button_finish()
         for production in self.filtered(lambda p: not p.uom_id.is_zero(p.qty_producing)):
-            production.move_raw_ids.filtered(lambda m: not m.picked).picked = True
+            production.move_raw_ids.filtered(lambda m: not m.picked and not m._should_bypass_set_qty_producing()).picked = True
         productions_not_to_backorder._post_inventory(cancel_backorder=True)
         productions_to_backorder._post_inventory(cancel_backorder=True)
 
@@ -2615,13 +2628,6 @@ class MrpProduction(models.Model):
         action['context'] = context
         return action
 
-    @api.model
-    def get_empty_list_help(self, help_message):
-        self = self.with_context(
-            empty_list_help_document_name=_("manufacturing order"),
-        )
-        return super(MrpProduction, self).get_empty_list_help(help_message)
-
     def _log_downside_manufactured_quantity(self, moves_modification, cancel=False):
 
         def _keys_in_groupby(move):
@@ -2754,7 +2760,7 @@ class MrpProduction(models.Model):
                 move[field] = vals
 
         for move in production.move_finished_ids:
-            move.move_dest_ids = [Command.set(dests[move.byproduct_id.id])]
+            move.move_dest_ids = [Command.set(dests.get(move.byproduct_id.id, []))]
 
         self.move_dest_ids.created_production_id = production.id
 
@@ -2896,6 +2902,7 @@ class MrpProduction(models.Model):
                 bom_line.product_id,
                 bom_qty / ratio,
                 bom_line.uom_id,
+                operation_id=bom_line.operation_id.id,
                 bom_line=bom_line
             )
             raw_moves_values.append(raw_move_vals)
@@ -3107,23 +3114,10 @@ class MrpProduction(models.Model):
 
     def _set_quantities(self):
         self.ensure_one()
-        self.qty_producing = self.product_qty - self.qty_produced
-        self._set_qty_producing()
+        if not self.qty_producing:
+            self.qty_producing = self.product_qty - self.qty_produced
+            self._set_qty_producing()
         self._mark_byproducts_as_produced()
-
-        missing_lot_id_products = ""
-        for move in self.move_raw_ids:
-            if move.state in ('done', 'cancel') or not move.product_uom_qty:
-                continue
-            if move.picked and move.has_tracking in ('serial', 'lot') and \
-                any(not line.lot_id for line in move.move_line_ids if line.quantity and line.picked):
-                missing_lot_id_products += "\n  - %s" % move.product_id.display_name
-        if missing_lot_id_products:
-            error_msg = _(
-                "You need to supply Lot/Serial Number for products and 'consume' them: %(missing_products)s",
-                missing_products=missing_lot_id_products,
-            )
-            raise UserError(error_msg)
 
     def _get_autoprint_done_report_actions(self):
         """ Reports to auto-print when MO is marked as done
@@ -3255,6 +3249,40 @@ class MrpProduction(models.Model):
         self.qty_producing = 0
         self._set_qty_producing(False)
 
+    def get_forecast_infos(self):
+        self.ensure_one()
+        warehouse = self.location_dest_id.warehouse_id
+        result_base = {
+            "warehouse_id": warehouse.id,
+            "digits": self.env['decimal.precision'].precision_get('Product Unit'),
+            "show_uoms": self.env.user.has_group('uom.group_uom'),
+        }
+        if self.state == 'draft':
+            virtual_available = self.product_id.with_context(warehouse_id=warehouse.id).virtual_available
+            report_values = self.env['report.mrp.report_mo_overview']._get_report_data(self.id)
+            max_producible_qty = report_values['summary']['max_producible_qty']
+            return {**result_base,
+                "forecasted": virtual_available,
+                "product_uom": self.product_id.uom_id.display_name,
+                "max_producible": max_producible_qty,
+                "production_uom": self.uom_id.display_name,
+            }
+        if self.state in ['confirmed', 'progress']:
+            report_values = self.env['report.mrp.report_mo_overview']._get_report_data(self.id)
+            producible_qty = report_values['summary']['producible_qty']
+            return {**result_base,
+                "ready_to_produce": producible_qty,
+                "quantity": self.product_qty,
+                "production_uom": self.uom_id.display_name,
+            }
+        if self.state in ['to_close', 'done']:
+            virtual_available = self.product_id.with_context(warehouse_id=warehouse.id).virtual_available
+            return {**result_base,
+                "forecasted": virtual_available,
+                "product_uom": self.product_id.uom_id.display_name,
+            }
+        return {}
+
     def _track_execute(self, track_init_values, trackings, track_records=None):
         """
            Extend tracking behavior to manage the `previous_date_start` field
@@ -3344,11 +3372,10 @@ class MrpProduction(models.Model):
         """Re-sequence the workorders of a given production"""
         self.ensure_one()
         # reorganize the workorders to put the kit operations first
-        phantom_workorders = self.workorder_ids.filtered(lambda wo: wo.operation_id.bom_id.type == 'phantom')
+        phantom_workorders, non_phantom_workorders = self.workorder_ids.partitioned(lambda wo: wo.operation_id.bom_id.type == 'phantom')
         for index_wo, wo in enumerate(phantom_workorders):
             wo.sequence = index_wo
         offset = len(phantom_workorders)
-        non_phantom_workorders = self.workorder_ids - phantom_workorders
         operation_sequence_map = {op.id: index for index, op in enumerate(self.bom_id.operation_ids)}
         for index_wo, wo in enumerate(non_phantom_workorders):
             if wo.operation_id:

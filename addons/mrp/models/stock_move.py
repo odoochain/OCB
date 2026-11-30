@@ -42,7 +42,7 @@ class StockMove(models.Model):
         'mrp.routing.workcenter', related='raw_material_production_id.bom_id.operation_ids')
     operation_id = fields.Many2one(
         'mrp.routing.workcenter', 'Operation To Consume', check_company=True,
-        domain="[('id', 'in', allowed_operation_ids)]")
+        ui_domain="[('id', 'in', allowed_operation_ids)]")
     workorder_id = fields.Many2one(
         'mrp.workorder', 'Work Order To Consume', copy=False, check_company=True, index='btree_not_null')
     # Quantities to process, in normalized UoMs
@@ -76,12 +76,13 @@ class StockMove(models.Model):
     def _compute_location_id(self):
         ids_to_super = set()
         for move in self:
+            if move.is_scrap or (not move.production_id and not move.raw_material_production_id):
+                ids_to_super.add(move.id)
+                continue
             if move.production_id:
                 move.location_id = move.product_id.with_company(move.company_id).property_stock_production.id
-            elif move.raw_material_production_id:
-                move.location_id = move.raw_material_production_id.location_src_id
             else:
-                ids_to_super.add(move.id)
+                move.location_id = move.raw_material_production_id.location_src_id
         return super(StockMove, self.browse(ids_to_super))._compute_location_id()
 
     @api.depends('raw_material_production_id.location_dest_id', 'production_id.location_dest_id')
@@ -254,6 +255,7 @@ class StockMove(models.Model):
                     values['location_dest_id'] = mo.production_location_id.id
                     if not values.get('location_id'):
                         values['location_id'] = mo.location_src_id.id
+                    values['warehouse_id'] = self.env['stock.location'].browse(values['location_id']).warehouse_id.id
                     if mo.state in ('progress', 'to_close', 'done') and mo.qty_producing > 0:
                         values['picked'] = True
                     if mo.state == 'done':
@@ -489,9 +491,12 @@ class StockMove(models.Model):
 
     def _prepare_procurement_origin(self):
         self.ensure_one()
-        if self.raw_material_production_id and self.raw_material_production_id.orderpoint_id:
+        if self.raw_material_production_id and self._should_use_production_origin():
             return self.origin
         return super()._prepare_procurement_origin()
+
+    def _should_use_production_origin(self):
+        return True
 
     def _prepare_phantom_move_values(self, bom_line, product_qty, quantity_done):
         return {
@@ -529,6 +534,12 @@ class StockMove(models.Model):
 
     def _is_consuming(self):
         return super()._is_consuming() or self.picking_type_id.code == 'mrp_operation'
+
+    def _get_quantity_to_assign(self):
+        res = super()._get_quantity_to_assign()
+        if self.raw_material_production_id and self.raw_material_production_id.qty_producing:
+            return self.uom_id._compute_quantity(self.should_consume_qty, self.product_id.uom_id)
+        return res
 
     def _get_backorder_move_vals(self):
         self.ensure_one()

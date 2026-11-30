@@ -18,10 +18,10 @@ declare module "services" {
     import { uiService } from "@web/core/ui/ui_plugin";
     import { sortableService } from "@web/core/utils/sortable_plugin";
     import { publicInteractionService } from "@web/public/interaction_service";
-    import { viewService } from "@web/views/view_service";
+    import { viewService } from "@web/views/view_plugin";
     import { actionService } from "@web/webclient/actions/action_plugin";
     import { profilingService } from "@web/webclient/debug/profiling/profiling_service";
-    import { menuService } from "@web/webclient/menus/menu_service";
+    import { menuService } from "@web/webclient/menus/menu_plugin";
     import { lazySessionService } from "@web/webclient/lazy_session_plugin";
     import { shareTargetService } from "@web/webclient/share_target/share_target_service";
 

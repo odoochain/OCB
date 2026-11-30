@@ -116,33 +116,6 @@ export function isStrikeThrough(node) {
 }
 
 /**
- * Return true if the given node font-size is equal to `props.size`.
- *
- * @param {Object} props
- * @param {Node} props.node A node to compare the font-size against.
- * @param {String} props.size The font-size value of the node that will be
- *     checked against.
- * @returns {boolean}
- */
-export function isFontSize(node, props) {
-    const element = closestElement(node);
-    return getComputedStyle(element)["font-size"] === props.size;
-}
-
-/**
- * Return true if the given node classlist contains `props.className`.
- *
- * @param {Object} props
- * @param {Node} node A node to compare the font-size against.
- * @param {String} props.className The name of the class.
- * @returns {boolean}
- */
-export function hasClass(node, props) {
-    const element = closestElement(node);
-    return element.classList.contains(props.className);
-}
-
-/**
  * Return true if the given node appears in a different direction than that of
  * the editable ('ltr' or 'rtl').
  *
@@ -156,13 +129,6 @@ export function hasClass(node, props) {
 export function isDirectionSwitched(node, editable) {
     const defaultDirection = editable.getAttribute("dir") || "ltr";
     return getComputedStyle(closestElement(node)).direction !== defaultDirection;
-}
-
-// /**
-//  * Return true if the given node is a row element.
-//  */
-export function isRow(node) {
-    return ["TH", "TD"].includes(node.tagName);
 }
 
 export function isZWS(node) {
@@ -601,7 +567,8 @@ export function isUnprotecting(node) {
 // This is a list of "paragraph-related elements", defined as elements that
 // behave like paragraphs. It is non-exhaustive and should not be used as a
 // standalone. @see isParagraphRelatedElement
-export const paragraphRelatedElements = ["P", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"];
+export const headingTags = ["H1", "H2", "H3", "H4", "H5", "H6"];
+export const paragraphRelatedElements = ["P", ...headingTags, "PRE"];
 
 /**
  * Return true if the given node allows "paragraph-related elements".
@@ -614,10 +581,17 @@ export function allowsParagraphRelatedElements(node) {
     return !isParagraphRelatedElement(node) && isBlock(node);
 }
 
+export function isHeadingRelatedElement(node) {
+    return node && headingTags.includes(node.nodeName);
+}
+
 export const phrasingContent = new Set(["#text", ...phrasingTagNames]);
 const flowContent = new Set([...phrasingContent, ...paragraphRelatedElements, "DIV", "HR"]);
 export const listItem = new Set(["LI"]);
 const listContainers = new Set(["UL", "OL"]);
+const tableContainerContent = new Set(["TR"]);
+const tableContent = new Set(["THEAD", "TBODY", "TFOOT"]).union(tableContainerContent);
+const rowContent = new Set(["TH", "TD"]);
 
 const allowedContent = {
     BLOCKQUOTE: flowContent,
@@ -634,8 +608,12 @@ const allowedContent = {
     UL: listItem,
     P: phrasingContent,
     PRE: phrasingContent,
+    TABLE: tableContent,
+    TBODY: tableContainerContent,
+    THEAD: tableContainerContent,
+    TFOOT: tableContainerContent,
     TD: flowContent,
-    TR: new Set(["TD"]),
+    TR: rowContent,
 };
 
 export function isParagraphRelatedElement(node) {
@@ -923,11 +901,11 @@ export function hasSameClasses(node, node2) {
 }
 
 export function isTextNode(node) {
-    return node.nodeType === Node.TEXT_NODE;
+    return node?.nodeType === Node.TEXT_NODE;
 }
 
 export function isElement(node) {
-    return node.nodeType === Node.ELEMENT_NODE;
+    return node?.nodeType === Node.ELEMENT_NODE;
 }
 
 export function isContentEditable(node) {
@@ -940,6 +918,13 @@ export function isContentEditableAncestor(node) {
         return false;
     }
     return node.isContentEditable && node.matches("[contenteditable]");
+}
+
+export function isEditionBoundary(node, editable) {
+    if (!node) {
+        return false;
+    }
+    return node === editable || isContentEditableAncestor(node);
 }
 
 export const QWEB_STYLE_ATTRS = ["t-att-class", "t-attf-class", "t-att-style", "t-attf-style"];

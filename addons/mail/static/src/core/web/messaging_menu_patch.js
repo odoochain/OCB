@@ -35,7 +35,7 @@ const messagingMenuPatch = {
             this.openThread(message.thread, options);
         } else {
             this.openFailureView(failure, options);
-            this.close?.();
+            this.props.close?.();
         }
     },
     /**
@@ -45,7 +45,7 @@ const messagingMenuPatch = {
      */
     async openThread(thread, { isMiddleClick } = {}) {
         thread.open({ focus: true, fromMessagingMenu: true, newWindow: isMiddleClick });
-        this.close?.();
+        this.props.close?.();
     },
     /**
      * @param {import("models").Failure} failure
@@ -75,7 +75,7 @@ const messagingMenuPatch = {
         );
     },
     cancelNotifications(failure) {
-        return this.env.services.orm.call(failure.resModel, "notify_cancel_by_type", [], {
+        return this.store.orm.call(failure.resModel, "notify_cancel_by_type", [], {
             notification_type: failure.type,
         });
     },

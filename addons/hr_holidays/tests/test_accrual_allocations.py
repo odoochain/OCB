@@ -2581,15 +2581,16 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
     @freeze_time('2023-09-01')
     def test_accrual_creation_on_anterior_date(self):
         accrual_plan = self.accrual_plan_weekly_carryover_lost
-        accrual_allocation = self.env['hr.leave.allocation'].new({
-            'name': 'Employee allocation',
-            'work_entry_type_id': self.work_entry_type.id,
-            'date_from': '2023-01-01',
-            'employee_id': self.employee_emp.id,
-            'accrual_plan_id': accrual_plan.id,
-        })
-        # As the duration is set to a onchange, we need to force that onchange to run
-        accrual_allocation._onchange_process_accrual_plans()
+
+        # the duration is set by a onchange, let's use the form view to create the allocation
+        with Form(self.env['hr.leave.allocation']) as form:
+            form.name = 'Employee allocation'
+            form.date_from = '2023-01-01'
+            form.work_entry_type_id = self.work_entry_type
+            form.accrual_plan_id = accrual_plan
+            form.employee_id = self.employee_emp
+
+        accrual_allocation = form.record
         accrual_allocation.action_approve()
         # The amount of days should be computed as if it was accrued since
         # the start date of the allocation.
@@ -3189,7 +3190,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         ))
 
     def test_time_off_balance_computation(self):
-        """ Assert `get_allocation_data` computes properly the balance of a time off type
+        """ Assert `get_allocation_data` computes properly the balance of a time type
             which is linked to an accrual allocation with expiring days + limited amount
             of carriedover duration
         """
@@ -3888,6 +3889,9 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         """
         allocation = self._create_form_test_accrual_allocation(
             self.work_entry_type_day, '2024-01-01', self.employee_emp, self.accrual_plan_yearly_max_carriedover_days_start)
+        allocation.action_approve()
+        # The amount accrued by the onchange must be saved, otherwise the yearly cap is bypassed
+        self.assertEqual(allocation.yearly_accrued_days, 21)
 
         # take 10 days in the past
         self._create_leave(self.employee_emp, self.work_entry_type_day, '2024-12-09', '2024-12-20', validate=True)
@@ -3933,6 +3937,39 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         allocation.action_refuse()
         self.env['hr.leave']._cancel_invalid_leaves()
         self.assertEqual(leave.state, 'cancel')
+
+    @freeze_time('2024-10-15')
+    def test_accrual_yearly_cap_onchange_rerun(self):
+        """ Assert the amount accrued by a previous run of the onchange is not kept when the start date
+            is edited several times in the form, otherwise it consumes the yearly cap of the final run
+        """
+        accrual_plan = self.env['hr.leave.accrual.plan'].create({
+            'name': 'Test Plan',
+            'work_entry_type_id': self.work_entry_type_day.id,
+            'accrued_gain_time': 'start',
+            'carryover_date': 'year_start',
+            'can_be_carryover': True,
+            'level_ids': [Command.create({
+                'milestone_date': 'creation',
+                'added_value': 2,
+                'frequency': 'monthly',
+                'cap_accrued_time_yearly': True,
+                'maximum_leave_yearly': 12,
+                'action_with_unused_accruals': 'lost',
+            })],
+        })
+        with Form(self.env['hr.leave.allocation'], 'hr_holidays.hr_leave_allocation_view_form_manager') as form:
+            form.name = 'Test accrual allocation'
+            form.accrual_plan_id = accrual_plan
+            # The onchange runs a first time with the default start date (today)
+            form.employee_id = self.employee_emp
+            form.work_entry_type_id = self.work_entry_type_day
+            form.date_from = '2024-05-01'
+            form.date_from = '2024-03-01'
+        allocation = form.record
+        # 2 days per month from March to October is 16 days, capped to 12
+        self.assertEqual(allocation.number_of_days, 12)
+        self.assertEqual(allocation.yearly_accrued_days, 12)
 
     @freeze_time('2026-01-01')
     def test_department_accrual_allocation(self):
@@ -4180,3 +4217,148 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             ('employee_id', '=', test_employee.id),
         ])
         self.assertEqual(len(created_allocation), 2, "Another accrual allocation should be created for the employee based on their working schedule.")
+
+    def test_accrual_allocation_on_yearly_anniversary_date(self):
+        accrual_plan = self.dummy_accrual_plan
+        accrual_plan.update({'level_ids': [(0, 0, {
+            'added_value': 20,
+            'added_value_type': 'day',
+            'frequency': 'yearly',
+            'yearly_option': 'anniversary',
+            'milestone_date': 'creation',
+            'action_with_unused_accruals': 'all',
+            'carryover_options': 'unlimited',
+            'accrual_validity': False,
+        })]})
+
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager).create({
+            'name': 'Yearly Accrual',
+            'accrual_plan_id': accrual_plan.id,
+            'employee_id': self.employee_emp.id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'date_from': date(2026, 9, 21),
+            'number_of_days': 0,
+        })
+
+        self._assert_get_allocation_data(allocation, (
+            ('2026-09-21', 0),
+            ('2027-09-20', 0),
+            ('2027-09-21', 20),
+            ('2028-09-20', 20),
+            ('2028-09-21', 40),
+        ), ('allocated_duration',))
+
+    def test_accrual_allocation_on_monthly_anniversary_date(self):
+        accrual_plan = self.dummy_accrual_plan
+        accrual_plan.update({'level_ids': [(0, 0, {
+            'added_value': 2,
+            'added_value_type': 'day',
+            'frequency': 'monthly',
+            'monthly_option': 'anniversary',
+            'milestone_date': 'creation',
+            'action_with_unused_accruals': 'all',
+            'carryover_options': 'unlimited',
+            'accrual_validity': False,
+        })]})
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager).create({
+            'name': 'Monthly Accrual',
+            'accrual_plan_id': accrual_plan.id,
+            'employee_id': self.employee_emp.id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'date_from': date(2026, 9, 21),
+            'number_of_days': 0,
+        })
+
+        self._assert_get_allocation_data(allocation, (
+            ('2026-09-21', 0),
+            ('2026-10-20', 0),
+            ('2026-10-21', 2),
+            ('2027-09-21', 24),
+        ), ('allocated_duration',))
+
+    def test_accrual_allocation_on_weekly_anniversary_date(self):
+        accrual_plan = self.dummy_accrual_plan
+        accrual_plan.update({'level_ids': [(0, 0, {
+            'added_value': 1,
+            'added_value_type': 'day',
+            'frequency': 'weekly',
+            'weekly_option': 'anniversary',
+            'milestone_date': 'creation',
+            'action_with_unused_accruals': 'all',
+            'carryover_options': 'unlimited',
+            'accrual_validity': False,
+        })]})
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager).create({
+            'name': 'Weekly Accrual',
+            'accrual_plan_id': accrual_plan.id,
+            'employee_id': self.employee_emp.id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'date_from': date(2026, 9, 21),
+            'number_of_days': 0,
+        })
+
+        self._assert_get_allocation_data(allocation, (
+            ('2026-09-21', 0),
+            ('2026-09-27', 0),
+            ('2026-09-28', 1),
+            ('2026-10-04', 1),
+            ('2026-10-05', 2),
+            ('2027-01-01', 14),
+        ), ('allocated_duration',))
+
+    def test_accrual_allocation_from_working_schedule_contract_template(self):
+        """ A contract template (version without employee) never gets an allocation
+        from its working schedule. """
+        attendances = []
+        for index in range(5):
+            attendances.append((0, 0, {
+                'hour_from': 8,
+                'hour_to': 12,
+                'dayofweek': str(index),
+            }))
+            attendances.append((0, 0, {
+                'hour_from': 13,
+                'hour_to': 18,
+                'dayofweek': str(index),
+            }))
+        calendar_emp = self.env['resource.calendar'].create({
+            'name': '45 Hours',
+            'attendance_ids': attendances,
+            'leave_accrual_plan_id': self.accrual_plan_monthly_end.id,
+        })
+        contract_template = self.env['hr.version'].create({
+            'name': 'Contract Template',
+            'employee_id': False,
+        })
+        contract_template.resource_calendar_id = calendar_emp
+        self.assertFalse(contract_template.allocation_from_working_schedule_id)
+
+    def test_allocation_warning_uses_request_date_balance(self):
+        """
+        The allocation warning of a time off request must be based on the balance at the
+        request start date (including future accruals).
+        """
+        with freeze_time('2026-01-15'):
+            allocation = self._create_form_test_accrual_allocation(
+                self.work_entry_type_day,
+                '2026-01-01',
+                self.employee_emp,
+                self.accrual_plan_monthly_end,
+            )
+            allocation.action_approve()
+            self.assertEqual(allocation.number_of_days, 0)
+
+            # 2 days accrued on each of 2026-02-01, 2026-03-01 and 2026-04-01
+            with Form(self.env['hr.leave'].with_context(default_employee_id=self.employee_emp.id)) as leave_form:
+                leave_form.work_entry_type_id = self.work_entry_type_day
+                leave_form.request_date_from = date(2026, 4, 7)
+                leave_form.request_date_to = date(2026, 4, 10)
+                self.assertEqual(leave_form.number_of_days, 4)
+                self.assertFalse(leave_form.allocation_display_warning)
+            leave = leave_form.record
+            self.assertFalse(leave.allocation_display_warning)
+
+            leave_form = Form(leave)
+            leave_form.request_date_to = date(2026, 4, 15)
+            self.assertEqual(leave_form.number_of_days, 7)
+            self.assertEqual(leave_form.allocation_display_warning, "Only 6.0 day(s) available")

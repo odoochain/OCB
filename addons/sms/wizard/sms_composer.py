@@ -85,7 +85,7 @@ class SmsComposer(models.TransientModel):
     numbers = fields.Char('Recipients (Numbers)')
     sanitized_numbers = fields.Char('Sanitized Number', compute='_compute_sanitized_numbers', compute_sudo=False)
     # content
-    template_id = fields.Many2one('sms.template', string='Use Template', domain="[('model', '=', res_model)]")
+    template_id = fields.Many2one('sms.template', string='Use Template', ui_domain="[('model', '=', res_model)]")
     body = fields.Text(
         'Message', compute='_compute_body',
         precompute=True, readonly=False, store=True, required=True)
@@ -99,7 +99,6 @@ class SmsComposer(models.TransientModel):
     template_name = fields.Char(string='Template Name')
 
     @api.depends('res_ids_count')
-    @api.depends_context('sms_composition_mode')
     def _compute_composition_mode(self):
         for composer in self:
             if self.env.context.get('sms_composition_mode') == 'guess' or not composer.composition_mode:

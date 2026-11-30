@@ -1,32 +1,24 @@
+import { deleteBackward } from "@html_editor/../tests/_helpers/user_actions";
 import {
-    click,
-    contains,
+    contains as mailContains,
     defineMailModels,
-    insertText,
     openDiscuss,
     start,
     startServer,
 } from "@mail/../tests/mail_test_helpers";
-import { htmlInsertText } from "@mail/../tests/mail_test_helpers_html";
-import { beforeEach, describe, expect, test } from "@odoo/hoot";
+import {
+    containsTextInComposer,
+    getEditorFromComposerEl,
+    insertTextInComposer,
+} from "@mail/../tests/mail_test_helpers_composer";
+import { describe, expect, test } from "@odoo/hoot";
 import { mockDate } from "@odoo/hoot-mock";
-import { Command, getService, serverState } from "@web/../tests/web_test_helpers";
-import { patch } from "@web/core/utils/patch";
+import { Command, contains, getService, serverState } from "@web/../tests/web_test_helpers";
 
-import { Composer } from "@mail/core/common/composer";
-import { press } from "@odoo/hoot-dom";
+import { press, waitFor, waitForNone } from "@odoo/hoot-dom";
 
 describe.current.tags("desktop");
 defineMailModels();
-
-beforeEach(() => {
-    // Simulate real user interactions
-    patch(Composer.prototype, {
-        isEventTrusted() {
-            return true;
-        },
-    });
-});
 
 test('[text composer] display command suggestions on typing "/"', async () => {
     const pyEnv = await startServer();
@@ -36,10 +28,9 @@ test('[text composer] display command suggestions on typing "/"', async () => {
     });
     await start();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-suggestionList");
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
-    await insertText(".o-mail-Composer-input", "/");
-    await contains(".o-mail-Composer-suggestionList .o-open");
+    await focus(".o-mail-Composer-html");
+    await insertTextInComposer(".o-mail-Composer", "/");
+    await waitFor(".o-mail-Composer-suggestionList .o-open:count(1)");
 });
 
 test.tags("html composer");
@@ -50,18 +41,11 @@ test("display command suggestions on typing '/'", async () => {
         channel_type: "channel",
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-suggestionList");
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
-    await focus(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "/");
-    await contains(".o-mail-Composer-suggestionList .o-open");
+    await focus(".o-mail-Composer-html");
+    await insertTextInComposer(".o-mail-Composer", "/");
+    await waitFor(".o-mail-Composer-suggestionList .o-open:count(1)");
 });
 
 test("[text composer] use a command for a specific channel type", async () => {
@@ -69,12 +53,11 @@ test("[text composer] use a command for a specific channel type", async () => {
     const channelId = pyEnv["discuss.channel"].create({ channel_type: "chat" });
     await start();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-suggestionList");
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
-    await contains(".o-mail-Composer-input", { value: "" });
-    await insertText(".o-mail-Composer-input", "/");
-    await click(".o-mail-Composer-suggestion strong:text('who')");
-    await contains(".o-mail-Composer-input", { value: "/who " });
+    await focus(".o-mail-Composer-html.odoo-editor-editable");
+    await containsTextInComposer(".o-mail-Composer", "");
+    await insertTextInComposer(".o-mail-Composer", "/");
+    await contains(".o-mail-Composer-suggestion strong:text('who'):count(1)").click();
+    await containsTextInComposer(".o-mail-Composer", "/who\u00a0");
 });
 
 test.tags("html composer");
@@ -82,19 +65,12 @@ test("use a command for a specific channel type", async () => {
     const pyEnv = await startServer();
     const channelId = pyEnv["discuss.channel"].create({ channel_type: "chat" });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-suggestionList");
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
-    await focus(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "/");
-    await click(".o-mail-Composer-suggestion strong:text('who')");
-    await contains(".o-mail-Composer-html.odoo-editor-editable:text('/who')");
+    await focus(".o-mail-Composer-html");
+    await insertTextInComposer(".o-mail-Composer", "/");
+    await contains(".o-mail-Composer-suggestion strong:text('who'):count(1)").click();
+    await containsTextInComposer(".o-mail-Composer", "/who\u00a0");
 });
 
 test("[text composer] command suggestion should only open if command is the first character", async () => {
@@ -105,14 +81,13 @@ test("[text composer] command suggestion should only open if command is the firs
     });
     await start();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-suggestionList");
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
-    await contains(".o-mail-Composer-input", { value: "" });
-    await insertText(".o-mail-Composer-input", "bluhbluh ");
-    await contains(".o-mail-Composer-input", { value: "bluhbluh " });
-    await insertText(".o-mail-Composer-input", "/");
+    await focus(".o-mail-Composer-html.odoo-editor-editable");
+    await containsTextInComposer(".o-mail-Composer", "");
+    await insertTextInComposer(".o-mail-Composer", "bluhbluh");
+    await containsTextInComposer(".o-mail-Composer", "bluhbluh");
+    await insertTextInComposer(".o-mail-Composer", "/");
     // weak test, no guarantee that we waited long enough for the potential list to open
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
+    await waitForNone(".o-mail-Composer-suggestionList .o-open");
 });
 
 test.tags("html composer");
@@ -123,21 +98,14 @@ test("command suggestion should only open if command is the first character", as
         channel_type: "channel",
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-suggestionList");
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
-    await focus(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "bluhbluh");
-    await contains(".o-mail-Composer-html.odoo-editor-editable:text('bluhbluh')");
-    await htmlInsertText(editor, "/");
+    await focus(".o-mail-Composer-html");
+    await insertTextInComposer(".o-mail-Composer", "bluhbluh");
+    await containsTextInComposer(".o-mail-Composer", "bluhbluh");
+    await insertTextInComposer(".o-mail-Composer", "/");
     // weak test, no guarantee that we waited long enough for the potential list to open
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
+    await waitForNone(".o-mail-Composer-suggestionList .o-open");
 });
 
 test("Sort partner suggestions by recent chats", async () => {
@@ -203,19 +171,20 @@ test("Sort partner suggestions by recent chats", async () => {
         expect.step("new_message")
     );
     await openDiscuss();
-    await click(".o-mail-NotificationItem:has(:text('User 2'))");
-    await insertText(".o-mail-Composer-input", "This is a test");
+    await contains(".o-mail-NotificationItem:has(:text('User 2')):count(1)").click();
+    await insertTextInComposer(".o-mail-Composer", "This is a test");
     await press("Enter");
-    await contains(".o-mail-Message-content:text('This is a test')");
+    await waitFor(".o-mail-Message-content:text('This is a test'):count(1)");
     await expect.waitForSteps(["new_message"]);
-    await click(".o-mail-MessagingMenu-tab[data-id='channel']");
-    await click(".o-mail-NotificationItem:has(:text('General'))");
-    await insertText(".o-mail-Composer-input[placeholder='Message #General…']", "@");
-    await insertText(".o-mail-Composer-input", "User");
-    await contains(".o-mail-Composer-suggestion strong", { count: 3 });
-    await contains(".o-mail-Composer-suggestion:eq(0) strong:text('User 2')");
-    await contains(".o-mail-Composer-suggestion:eq(1) strong:text('User 3')");
-    await contains(".o-mail-Composer-suggestion:eq(2) strong:text('User 1')");
+    await contains(".o-mail-MessagingMenu-tab[data-id='channel']:count(1)").click();
+    await contains(".o-mail-NotificationItem:has(:text('General')):count(1)").click();
+    await waitFor(".o-mail-Composer [o-we-hint-text='Message #General…']:count(1)");
+    await insertTextInComposer(".o-mail-Composer", "@");
+    await insertTextInComposer(".o-mail-Composer", "User");
+    await waitFor(".o-mail-Composer-suggestion strong:count(3)");
+    await waitFor(".o-mail-Composer-suggestion:eq(0) strong:text('User 2'):count(1)");
+    await waitFor(".o-mail-Composer-suggestion:eq(1) strong:text('User 3'):count(1)");
+    await waitFor(".o-mail-Composer-suggestion:eq(2) strong:text('User 1'):count(1)");
 });
 
 test("mention suggestion are shown after deleting a character", async () => {
@@ -231,14 +200,13 @@ test("mention suggestion are shown after deleting a character", async () => {
     });
     await start();
     await openDiscuss(channelId);
-    await insertText(".o-mail-Composer-input", "@John D");
-    await contains(".o-mail-Composer-suggestion strong:text('John Doe')");
-    await insertText(".o-mail-Composer-input", "a");
-    await contains(".o-mail-Composer-suggestion strong:text('John D')", { count: 0 });
-    // Simulate pressing backspace
-    const textarea = document.querySelector(".o-mail-Composer-input");
-    textarea.value = textarea.value.slice(0, -1);
-    await contains(".o-mail-Composer-suggestion strong:text('John Doe')");
+    await insertTextInComposer(".o-mail-Composer", "@John D");
+    await waitFor(".o-mail-Composer-suggestion strong:text('John Doe'):count(1)");
+    await insertTextInComposer(".o-mail-Composer", "a");
+    await waitForNone(".o-mail-Composer-suggestion strong:text('John D')");
+    const editor = getEditorFromComposerEl(".o-mail-Composer");
+    deleteBackward(editor);
+    await waitFor(".o-mail-Composer-suggestion strong:text('John Doe'):count(1)");
 });
 
 test("[text composer] command suggestion are shown after deleting a character", async () => {
@@ -254,14 +222,14 @@ test("[text composer] command suggestion are shown after deleting a character", 
     });
     await start();
     await openDiscuss(channelId);
-    await insertText(".o-mail-Composer-input", "/he");
-    await contains(".o-mail-Composer-suggestion strong:text('help')");
-    await insertText(".o-mail-Composer-input", "e");
-    await contains(".o-mail-Composer-suggestion strong:text('help')", { count: 0 });
-    // Simulate pressing backspace
-    const textarea = document.querySelector(".o-mail-Composer-input");
-    textarea.value = textarea.value.slice(0, -1);
-    await contains(".o-mail-Composer-suggestion strong:text('help')");
+    await focus(".o-mail-Composer-html");
+    await insertTextInComposer(".o-mail-Composer", "/he");
+    await waitFor(".o-mail-Composer-suggestion strong:text('help'):count(1)");
+    await insertTextInComposer(".o-mail-Composer", "e");
+    await waitForNone(".o-mail-Composer-suggestion strong:text('help')");
+    const editor = getEditorFromComposerEl(".o-mail-Composer-html");
+    deleteBackward(editor);
+    await waitFor(".o-mail-Composer-suggestion strong:text('help'):count(1)");
 });
 
 test.tags("html composer");
@@ -277,22 +245,15 @@ test("command suggestion are shown after deleting a character", async () => {
         ],
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-suggestionList");
-    await contains(".o-mail-Composer-suggestionList .o-open", { count: 0 });
-    await focus(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "/he");
-    await contains(".o-mail-Composer-suggestion strong:text('help')");
-    await htmlInsertText(editor, "e");
-    await contains(".o-mail-Composer-suggestion strong:text('help')", { count: 0 });
+    await focus(".o-mail-Composer-html");
+    await insertTextInComposer(".o-mail-Composer", "/he");
+    await waitFor(".o-mail-Composer-suggestion strong:text('help'):count(1)");
+    await insertTextInComposer(".o-mail-Composer", "e");
+    await waitForNone(".o-mail-Composer-suggestion strong:text('help')");
     await press("Backspace");
-    await contains(".o-mail-Composer-suggestion strong:text('help')");
+    await waitFor(".o-mail-Composer-suggestion strong:text('help'):count(1)");
 });
 
 test("mention suggestion displays OdooBot before archived partners", async () => {
@@ -309,9 +270,9 @@ test("mention suggestion displays OdooBot before archived partners", async () =>
     });
     await start();
     await openDiscuss(channelId);
-    await insertText(".o-mail-Composer-input", "@");
-    await contains(".o-mail-Composer-suggestion", { count: 3 });
-    await contains(".o-mail-Composer-suggestion:has(:text('OdooBot'))", {
+    await insertTextInComposer(".o-mail-Composer", "@");
+    await waitFor(".o-mail-Composer-suggestion:count(3)");
+    await mailContains(".o-mail-Composer-suggestion:has(:text('OdooBot'))", {
         before: [
             ".o-mail-Composer-suggestion:has(:text('Mitchell Admin'))",
             {

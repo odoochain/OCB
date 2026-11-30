@@ -999,10 +999,10 @@ test("should drag and drop image with its caption(1)", async () => {
             <figure contenteditable="false">
                 <img class="img-fluid test-image o_editable_media" src="${base64Img}" data-caption-id="${captionId}" data-caption="${caption}">
                 <figcaption contenteditable="false" class="mt-2" placeholder="${caption}">
-                    <span class="o_caption_editable" contenteditable="true" data-caption-id="1">Hello[]</span>
+                    <span class="o_caption_editable" contenteditable="true" data-caption-id="1">Hello</span>
                 </figcaption>
             </figure>
-            <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
+            <p o-we-hint-text='Type "/" for commands' class="o-we-hint">[]<br></p>
         `)
     );
 });
@@ -1052,10 +1052,10 @@ test("should drag and drop image with its caption(2)", async () => {
             <figure contenteditable="false">
                 <img class="img-fluid test-image o_editable_media" src="${base64Img}" data-caption-id="${captionId}" data-caption="${caption}">
                 <figcaption contenteditable="false" class="mt-2" placeholder="${caption}">
-                    <span class="o_caption_editable" contenteditable="true" data-caption-id="1">Hello[]</span>
+                    <span class="o_caption_editable" contenteditable="true" data-caption-id="1">Hello</span>
                 </figcaption>
             </figure>
-            <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
+            <p o-we-hint-text='Type "/" for commands' class="o-we-hint">[]<br></p>
         `)
     );
 });
@@ -1754,4 +1754,21 @@ test("should ignore figure with multiple images", async () => {
             </figure>`
         ),
     });
+});
+
+test.tags("focus required");
+test("loading an image with a caption within a figure nested within a figure embeds it", async () => {
+    const { editor } = await setupEditorWithEmbeddedCaption(`
+        <figure>
+            <figure>
+                <img class="img-fluid test-image" src="${base64Img}">
+                <figcaption>Hello</figcaption>
+            </figure>
+        </figure>
+    `);
+    const image = queryOne("img");
+    expect(image.getAttribute("data-caption")).toBe("Hello");
+    const span = queryOne("figure > figcaption > span.o_caption_editable");
+    expect(span.textContent).toBe("Hello");
+    expect(editor.document.activeElement).toBe(span);
 });

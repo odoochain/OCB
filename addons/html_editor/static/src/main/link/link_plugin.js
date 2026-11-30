@@ -1,6 +1,6 @@
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { closestElement, descendants, selectElements } from "@html_editor/utils/dom_traversal";
-import { mergeAdjacentTextNodes, unwrapContents } from "@html_editor/utils/dom";
+import { mergeAdjacentTextNodes, removeClass, unwrapContents } from "@html_editor/utils/dom";
 import { findInSelection, callbacksForCursorUpdate } from "@html_editor/utils/selection";
 import { _t } from "@web/core/l10n/translation";
 import { LinkPopover } from "./link_popover";
@@ -22,12 +22,17 @@ import { rpc } from "@web/core/network/rpc";
 import { memoize } from "@web/core/utils/functions";
 import { withSequence } from "@html_editor/utils/resource";
 import { isBlock, closestBlock } from "@html_editor/utils/blocks";
-import { isHtmlContentSupported } from "@html_editor/core/selection_plugin";
 import { isBrowserFirefox, isBrowserSafari } from "@web/core/browser/feature_detection";
 import { session } from "@web/session";
+import { FONT_SIZE_CLASSES } from "@html_editor/utils/formatting";
+
+const FONT_SIZED_SPAN_SELECTOR = [
+    ...FONT_SIZE_CLASSES.map((className) => `span.${className}`),
+    'span[style*="font-size"]',
+].join(", ");
+const FONT_SIZED_BUTTON_CLASS = "o_btn_with_font_size";
 
 /** @typedef {import("@odoo/owl").Component} Component */
-/** @typedef {import("plugins").CSSSelector} CSSSelector */
 /** @typedef {import("plugins").LazyTranslatedString} LazyTranslatedString */
 /**
  * @typedef {import("@html_editor/core/selection_plugin").EditorSelection} EditorSelection
@@ -54,10 +59,6 @@ function isLinkActive(selection) {
  */
 export function allowedToCreateLink(node) {
     return !closestElement(node, "label, button");
-}
-
-export function isLinkSupported(selection) {
-    return isHtmlContentSupported(selection) && allowedToCreateLink(selection.anchorNode);
 }
 
 /**
@@ -105,7 +106,7 @@ async function fetchInternalMetaData(url) {
     }
 
     const result = await keepLastPromise
-        .add(fetch(urlParsed))
+        .add(fetch(urlParsed, { headers: { "Odoo-Link-Preview": "True" } }))
         .then((response) => ({
             contentPromise: response.text(),
             type: response.headers.get("content-type"),
@@ -149,10 +150,16 @@ async function fetchInternalMetaData(url) {
 async function fetchAttachmentMetaData(url, ormService) {
     try {
         const urlParsed = new URL(url, window.location.origin);
-        const attachementId = parseInt(urlParsed.pathname.split("/").pop());
-        const result = (
-            await ormService.read("ir.attachment", [attachementId], ["name", "mimetype", "type"])
-        )[0];
+        const match = urlParsed.pathname.match(/^\/web\/content\/(\d+)(?:\/|$)/);
+        if (!match) {
+            return { name: url, type: "url" };
+        }
+        const attachmentId = parseInt(match[1]);
+        const [result] = await ormService.read(
+            "ir.attachment",
+            [attachmentId],
+            ["name", "mimetype", "type"]
+        );
         return result || { name: url, type: "url" };
     } catch {
         return { name: url, type: "url" };
@@ -160,17 +167,7 @@ async function fetchAttachmentMetaData(url, ormService) {
 }
 
 /**
- * @typedef { Object } LinkShared
- * @property { LinkPlugin['createLink'] } createLink
- * @property { LinkPlugin['getPathAsUrlCommand'] } getPathAsUrlCommand
- * @property { LinkPlugin['insertLink'] } insertLink
- */
-
-/**
- * @typedef {((link: HTMLLinkElement) => boolean | undefined)[]} is_link_editable_predicates
- * @typedef {((link: HTMLLinkElement) => boolean | undefined)[]} is_empty_link_legit_predicates
  * @typedef {(() => boolean | undefined)[]} is_link_allowed_on_selection_predicates
- * @typedef {CSSSelector[]} immutable_link_selectors
  * @typedef {{
  *      PopoverClass: Component;
  *      isAvailable: (linkEl: HTMLLinkElement) => boolean;
@@ -202,12 +199,13 @@ export class LinkPlugin extends Plugin {
         "baseContainer",
         "feff",
         "delete",
+        "properties",
     ];
     static defaultConfig = {
         allowStripDomain: true,
     };
     // @phoenix @todo: do we want to have createLink and insertLink methods in link plugin?
-    static shared = ["createLink", "insertLink", "getPathAsUrlCommand"];
+    static shared = shared(["createLink", "insertLink", "getPathAsUrlCommand", "supportsLink"]);
     /** @type {import("plugins").EditorResources} */
     resources = {
         user_commands: [
@@ -221,7 +219,7 @@ export class LinkPlugin extends Plugin {
                     const linkEl = findInSelection(selection, "a");
                     return linkEl
                         ? this.getResource("link_popovers").some((p) => p.isAvailable(linkEl))
-                        : isLinkSupported(selection);
+                        : this.supportsLink(selection);
                 },
             },
             {
@@ -230,7 +228,7 @@ export class LinkPlugin extends Plugin {
                 description: _t("Remove Link"),
                 icon: "link_off",
                 isAvailable: (selection) => {
-                    if (!isHtmlContentSupported(selection)) {
+                    if (!this.dependencies.dom.supportsHtmlContent(selection)) {
                         return false;
                     }
                     for (const node of this.dependencies.selection.getTargetedNodes()) {
@@ -258,6 +256,7 @@ export class LinkPlugin extends Plugin {
                 description: _t("Insert link (Ctrl + K)"),
                 groupId: "link",
                 commandId: "openLinkPopover",
+                opensUi: true,
                 isActive: isLinkActive,
                 isDisabled: (sel, nodes) =>
                     !this.isLinkAllowedOnSelection() || nodes.some((node) => !isStylable(node)),
@@ -272,6 +271,7 @@ export class LinkPlugin extends Plugin {
                 id: "link",
                 groupId: "image_link",
                 commandId: "openLinkPopover",
+                opensUi: true,
                 isActive: isLinkActive,
                 isDisabled: (sel, nodes) =>
                     !this.isLinkAllowedOnSelection() || nodes.some((node) => !isStylable(node)),
@@ -317,25 +317,16 @@ export class LinkPlugin extends Plugin {
 
         advanced_popover_options: [],
 
-        immutable_link_selectors: [
-            '[data-bs-toggle="tab"]',
-            '[data-bs-toggle="collapse"]',
-            '[data-bs-toggle="dropdown"]',
-            ".dropdown-item",
-            "[data-oe-model]",
-            ":has(>[data-oe-model])",
-            ".o_prevent_link_editor a",
+        properties: [
+            { predicate: "A", splittable: false },
+            { predicate: "[data-mimetype]", emptyLinkLegit: true },
+            {
+                predicate: `[data-bs-toggle="tab"], [data-bs-toggle="collapse"],
+                    [data-bs-toggle="dropdown"], .dropdown-item, [data-oe-model],
+                    :has(>[data-oe-model]), .o_prevent_link_editor a`,
+                immutableLink: true,
+            },
         ],
-        is_empty_link_legit_predicates: (linkEl) => {
-            if (linkEl.hasAttribute("data-mimetype")) {
-                return true;
-            }
-        },
-        is_node_splittable_predicates: (node) => {
-            if (node.nodeName === "A") {
-                return false;
-            }
-        },
         // When the selection fully covers a link, we consider that the link is selected.
         is_node_fully_selected_predicates: (node, selection) => {
             if (
@@ -358,6 +349,7 @@ export class LinkPlugin extends Plugin {
                 return closestLink;
             }
         },
+        system_classes: [FONT_SIZED_BUTTON_CLASS],
 
         /** Handlers */
         on_beforeinput_handlers: [
@@ -374,19 +366,25 @@ export class LinkPlugin extends Plugin {
         on_will_paste_handlers: this.updateCurrentLinkSyncState.bind(this),
         on_pasted_handlers: this.onPasteNormalizeLink.bind(this),
         on_selectionchange_handlers: this.handleSelectionChange.bind(this),
-        on_inserted_handlers: this.handleAfterInsert.bind(this),
+        on_content_updated_handlers: this.updateFontSizedButtonClass.bind(this),
         on_will_remove_handlers: () => this.closeLinkTools(),
+        on_content_inserted_handlers: this.onContentInserted.bind(this),
 
         /** Overrides */
         split_element_block_overrides: this.handleSplitBlock.bind(this),
         insert_line_break_element_overrides: this.handleInsertLineBreak.bind(this),
         delete_image_overrides: this.deleteImageLink.bind(this),
         delete_backward_overrides: withSequence(15, this.handleDeleteBackward.bind(this)),
+        delete_forward_overrides: withSequence(15, this.handleDeleteForward.bind(this)),
         double_click_overrides: this.doubleClickLinkOverrides.bind(this),
         triple_click_overrides: this.tripleClickButtonOverrides.bind(this),
 
         /** Processors */
-        clean_for_save_processors: (root) => this.removeEmptyLinks(root),
+        clean_for_save_processors: [
+            this.removeEmptyLinks.bind(this),
+            this.clearFontSizedButtonClass.bind(this),
+        ],
+        html_compatibility_processors: this.moveLinkColorToFont.bind(this),
         normalize_processors: this.normalizeLink.bind(this),
         to_inline_code_processors: (node) => {
             this.removeEmptyLinks(node);
@@ -447,20 +445,22 @@ export class LinkPlugin extends Plugin {
                         anchorNode: clickedEl,
                         anchorOffset: 1,
                     });
+                    this.dependencies.selection.focusEditable();
                 }
             } else if (!clickedEl.closest("a") && link) {
                 // This handles the case of clicking outside the link that is
                 // at the start/end of paragraph
-                ev.preventDefault();
                 const anchorFeff =
                     nodeSize(caretPosition.offsetNode) === caretPosition.offset
                         ? link.nextSibling
                         : link.previousSibling;
                 if (anchorFeff && isZwnbsp(anchorFeff)) {
+                    ev.preventDefault();
                     this.dependencies.selection.setSelection({
                         anchorNode: anchorFeff,
                         anchorOffset: 1,
                     });
+                    this.dependencies.selection.focusEditable();
                 }
             }
         });
@@ -493,7 +493,9 @@ export class LinkPlugin extends Plugin {
                     const selectionData = this.dependencies.selection.getSelectionData();
                     return (
                         selectionData.documentSelectionIsInEditable &&
-                        isHtmlContentSupported(selectionData.editableSelection) &&
+                        this.dependencies.dom.supportsHtmlContent(
+                            selectionData.editableSelection
+                        ) &&
                         this.isLinkAllowedOnSelection()
                     );
                 },
@@ -556,6 +558,13 @@ export class LinkPlugin extends Plugin {
         this.dependencies.selection.setSelection(
             { anchorNode: linkParent, anchorOffset: linkOffset + 1 },
             { normalize: false }
+        );
+    }
+
+    supportsLink(selection) {
+        return (
+            this.dependencies.dom.supportsHtmlContent(selection) &&
+            allowedToCreateLink(selection.anchorNode)
         );
     }
 
@@ -811,10 +820,11 @@ export class LinkPlugin extends Plugin {
         const commonAncestor = closestElement(selection.commonAncestorContainer, "A");
         const isNonEditableLink = commonAncestor && !commonAncestor.isContentEditable;
         if (!this.isLinkAllowedOnSelection() && !isNonEditableLink) {
-            return this.services.notification.add(
+            this.services.notification.add(
                 _t("Unable to create a link on the current selection."),
                 { type: "danger" }
             );
+            return this.dependencies.selection.focusEditable();
         }
         const context = this.getLinkPopoverContext(linkElement, type);
         const applyCallback = this.getApplyCallbacks(context);
@@ -837,6 +847,8 @@ export class LinkPlugin extends Plugin {
                     this.newlyInsertedLinks.delete(this.linkInDocument);
                 }
             }
+        } else {
+            this.dependencies.selection.focusEditable();
         }
     }
 
@@ -885,7 +897,13 @@ export class LinkPlugin extends Plugin {
         }
     }
 
-    normalizeLink(root) {
+    /**
+     * An inline color on an anchor only comes from an external style: the
+     * editor never colors an anchor itself. Remove it from the anchor, create
+     * a font tag inside it, and move the color to the font tag, so that the
+     * color is applied to the font element instead of the anchor element.
+     */
+    moveLinkColorToFont(root) {
         for (const anchorEl of selectElements(root, "a")) {
             if (/btn(-[a-z0-9_-]*)custom/.test(anchorEl.className)) {
                 // if the link is a customized button, we don't want to change the color
@@ -893,11 +911,6 @@ export class LinkPlugin extends Plugin {
             }
             const { color } = anchorEl.style;
             const childNodes = [...anchorEl.childNodes];
-            // For each anchor element, if it has an inline color style,
-            // (converted from an external style), remove it from the anchor,
-            // create a font tag inside it, and move the color to the font tag.
-            // This ensures the color is applied to the font element instead of
-            // the anchor element itself.
             if (color && childNodes.every(isPhrasingContent)) {
                 anchorEl.style.removeProperty("color");
                 const font =
@@ -910,7 +923,12 @@ export class LinkPlugin extends Plugin {
                 anchorEl.appendChild(newFont);
                 this.dependencies.color.colorElement(newFont, color, "color");
             }
+        }
+        return root;
+    }
 
+    normalizeLink(root) {
+        for (const anchorEl of selectElements(root, "a")) {
             // When a link contains unsupported element (like an iframe or a link),
             // we remove the link. Cases can happen when a image link is replaced
             // by a document or a video
@@ -964,14 +982,10 @@ export class LinkPlugin extends Plugin {
             }
         } else {
             const closestLinkElement = closestElement(selection.anchorNode, "A");
-            const isLinkEditable =
-                this.checkPredicates("is_link_editable_predicates", closestLinkElement) ?? false;
             if (closestLinkElement) {
                 if (closestLinkElement !== this.linkInDocument || !this.currentOverlay.isOpen) {
                     this.openLinkPopover(closestLinkElement);
                 }
-            } else if (isLinkEditable) {
-                this.openLinkPopover(closestLinkElement);
             } else {
                 this.linkInDocument = null;
                 this.closeLinkTools();
@@ -1163,6 +1177,29 @@ export class LinkPlugin extends Plugin {
         this.dependencies.history.commit();
     }
 
+    updateFontSizedButtonClass(root) {
+        const buttons = selectElements(root, ".btn");
+        const parentButton = closestElement(root, ".btn");
+        if (parentButton && parentButton !== root) {
+            buttons.push(parentButton);
+        }
+        for (const button of buttons) {
+            if (button.querySelector(FONT_SIZED_SPAN_SELECTOR)) {
+                button.classList.add(FONT_SIZED_BUTTON_CLASS);
+            } else if (button.classList.contains(FONT_SIZED_BUTTON_CLASS)) {
+                removeClass(button, FONT_SIZED_BUTTON_CLASS);
+            }
+        }
+        return root;
+    }
+
+    clearFontSizedButtonClass(root) {
+        for (const button of selectElements(root, `.${FONT_SIZED_BUTTON_CLASS}`)) {
+            removeClass(button, FONT_SIZED_BUTTON_CLASS);
+        }
+        return root;
+    }
+
     removeEmptyLinks(root) {
         const remove = (node) => {
             for (const child of node.childNodes) {
@@ -1179,7 +1216,7 @@ export class LinkPlugin extends Plugin {
                 [...link.childNodes].some(isVisible) ||
                 !link.parentElement.isContentEditable ||
                 this.dependencies.delete.isUnremovable(link) ||
-                (this.checkPredicates("is_empty_link_legit_predicates", link) ?? false)
+                this.dependencies.properties.get(link, "emptyLinkLegit", false)
             ) {
                 continue;
             }
@@ -1324,7 +1361,7 @@ export class LinkPlugin extends Plugin {
     prepareConvertToLink() {
         let selection = this.dependencies.selection.getEditableSelection();
         if (
-            isHtmlContentSupported(selection) &&
+            this.dependencies.dom.supportsHtmlContent(selection) &&
             !closestElement(selection.anchorNode, "a") &&
             selection.anchorNode.nodeType === Node.TEXT_NODE
         ) {
@@ -1429,8 +1466,7 @@ export class LinkPlugin extends Plugin {
         }
         [targetNode, targetOffset] = edge === "start" ? leftPos(targetNode) : rightPos(targetNode);
         blockToSplit = targetNode;
-        splitOrLineBreakCallback({ ...params, targetNode, targetOffset, blockToSplit });
-        return true;
+        return splitOrLineBreakCallback({ ...params, targetNode, targetOffset, blockToSplit });
     }
 
     handleDeleteBackward({ startContainer, startOffset, endContainer, endOffset }) {
@@ -1455,7 +1491,29 @@ export class LinkPlugin extends Plugin {
         return true;
     }
 
-    handleAfterInsert(insertedNodes) {
+    handleDeleteForward({ startContainer, startOffset }) {
+        if (
+            startContainer?.nextSibling?.textContent !== "\uFEFF" ||
+            nodeSize(startContainer) !== startOffset
+        ) {
+            return;
+        }
+        const feff = startContainer.nextSibling;
+        if (!feff.nextSibling || feff.nextSibling.nodeName !== "A") {
+            return;
+        }
+        const link = feff.nextSibling;
+        if (!link?.matches(".btn")) {
+            return;
+        }
+        this.dependencies.selection.setSelection({
+            anchorNode: link.firstChild,
+            anchorOffset: 1,
+        });
+        return true;
+    }
+
+    onContentInserted(insertedNodes) {
         for (const node of insertedNodes) {
             if (node.nodeType === Node.ELEMENT_NODE) {
                 for (const link of selectElements(node, "A")) {
@@ -1494,7 +1552,7 @@ export class LinkPlugin extends Plugin {
     }
 
     isLinkImmutable(linkEl) {
-        return this.getResource("immutable_link_selectors").some((s) => linkEl.matches(s));
+        return this.dependencies.properties.get(linkEl, "immutableLink", false);
     }
 
     doubleClickLinkOverrides(ev) {

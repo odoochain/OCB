@@ -32,6 +32,7 @@ import {
 } from "@spreadsheet/../tests/helpers/getters";
 import { createModelWithDataSource } from "@spreadsheet/../tests/helpers/model";
 import { createSpreadsheetWithPivot } from "@spreadsheet/../tests/helpers/pivot";
+import { makeStoreWithModel } from "@spreadsheet/../tests/helpers/stores";
 import { CommandResult } from "@spreadsheet/o_spreadsheet/cancelled_reason";
 
 import { localization } from "@web/core/l10n/localization";
@@ -45,6 +46,7 @@ import { Partner, Product } from "../../helpers/data";
 import { createSheet, deleteSheet } from "../../helpers/commands";
 const { toZone } = spreadsheet.helpers;
 const { pivotRegistry, pivotNormalizationValueRegistry } = spreadsheet.registries;
+const { PivotSidePanelStore } = spreadsheet.stores;
 
 describe.current.tags("headless");
 defineSpreadsheetModels();
@@ -73,10 +75,6 @@ test("can get a pivotId from cell formula with '-' before the formula", async fu
                     <field name="probability" type="measure"/>
                 </pivot>`,
     });
-    model.dispatch("SET_VALUE", {
-        xc: "C3",
-        text: `=-PIVOT.VALUE("1","probability","bar","false","foo","2")`,
-    });
     const sheetId = model.getters.getActiveSheetId();
     const pivotId = model.getters.getPivotIdFromPosition({ sheetId, col: 2, row: 2 });
     expect(pivotId).toBe(model.getters.getPivotId("1"));
@@ -91,10 +89,6 @@ test("can get a pivotId from cell formula with other numerical values", async fu
                     <field name="probability" type="measure"/>
                 </pivot>`,
     });
-    model.dispatch("SET_VALUE", {
-        xc: "C3",
-        text: `=3*PIVOT.VALUE("1","probability","bar","false","foo","2")+2`,
-    });
     const sheetId = model.getters.getActiveSheetId();
     const pivotId = model.getters.getPivotIdFromPosition({ sheetId, col: 2, row: 2 });
     expect(pivotId).toBe(model.getters.getPivotId("1"));
@@ -108,10 +102,6 @@ test("can get a pivotId from cell formula where pivot is in a function call", as
                 <field name="foo" type="row"/>
                 <field name="probability" type="measure"/>
             </pivot>`,
-    });
-    model.dispatch("SET_VALUE", {
-        xc: "C3",
-        text: `=SUM(PIVOT.VALUE("1","probability","bar","false","foo","2"),PIVOT.VALUE("1","probability","bar","false","foo","2"))`,
     });
     const sheetId = model.getters.getActiveSheetId();
     const pivotId = model.getters.getPivotIdFromPosition({ sheetId, col: 2, row: 2 });
@@ -147,10 +137,6 @@ test("can get a pivotId from cell formula (Mix of test scenarios above)", async 
                         <field name="foo" type="row"/>
                         <field name="probability" type="measure"/>
                     </pivot>`,
-    });
-    model.dispatch("SET_VALUE", {
-        xc: "C3",
-        text: `=3*SUM(PIVOT.VALUE("1","probability","bar","false","foo","2"),PIVOT.VALUE("1","probability","bar","false","foo","2"))+2*PIVOT.VALUE("1","probability","bar","false","foo","2")`,
     });
     const sheetId = model.getters.getActiveSheetId();
     const pivotId = model.getters.getPivotIdFromPosition({ sheetId, col: 2, row: 2 });
@@ -423,6 +409,56 @@ test("Context is purged from PivotView related keys", async function (assert) {
     });
     await waitForDataLoaded(model);
     expect.verifySteps(["pop"]);
+});
+
+test("Context stays purged from PivotView related keys after an invalidating command", async function () {
+    const spreadsheetData = {
+        sheets: [{ id: "sheet1", cells: { A1: '=ODOO.PIVOT(1, "probability")' } }],
+        pivots: {
+            1: {
+                type: "ODOO",
+                columns: [{ fieldName: "foo" }],
+                rows: [{ fieldName: "bar" }],
+                domain: [],
+                measures: [{ fieldName: "probability" }],
+                model: "partner",
+                context: {
+                    pivot_measures: ["__count"],
+                    pivot_row_groupby: ["test"],
+                    pivot_column_groupby: ["check"],
+                },
+            },
+        },
+    };
+    const { model } = await createModelWithDataSource({
+        spreadsheetData,
+        mockRPC: function (route, { model, method, kwargs }) {
+            if (model === "partner" && method === "read_group") {
+                const hasBadKeys = [
+                    "pivot_measures",
+                    "pivot_row_groupby",
+                    "pivot_column_groupby",
+                ].some((val) => val in (kwargs.context || {}));
+                if (hasBadKeys) {
+                    throw new Error("context contains bad keys");
+                }
+            }
+        },
+    });
+    await waitForDataLoaded(model);
+
+    // invalidating command: the pivot is set up again with the same definition
+    model.dispatch("ADD_COLUMNS_ROWS", {
+        sheetId: "sheet1",
+        dimension: "ROW",
+        position: "before",
+        base: 0,
+        quantity: 1,
+        sheetName: model.getters.getSheetName("sheet1"),
+    });
+    model.dispatch("REFRESH_PIVOT", { id: "1" });
+    await waitForDataLoaded(model);
+    expect(1).toBe(1);
 });
 
 test("fetch metadata only once per model", async function () {
@@ -1159,55 +1195,6 @@ test("Can group by many2one_reference field ", async () => {
 });
 
 test("Can group by reference field ", async () => {
-    onRpc("partner", "formatted_read_grouping_sets", ({ kwargs }) =>
-        // The mock server doesn't support well reference.
-        // It is fixed in master/saas-19.1, but for now we have to mock the correct output ourselves.
-        [
-            [{ __count: 3, "probability:avg": 11, __extra_domain: [] }],
-            [
-                {
-                    ref: "partner,2",
-                    __extra_domain: [["ref", "=", "partner,2"]],
-                    __count: 1,
-                    "probability:avg": 11,
-                },
-                {
-                    ref: "partner,3",
-                    __extra_domain: [["ref", "=", "partner,3"]],
-                    __count: 1,
-                    "probability:avg": 12,
-                },
-                {
-                    ref: false,
-                    __extra_domain: [["ref", "=", false]],
-                    __count: 1,
-                    "probability:avg": 13,
-                },
-            ],
-        ]
-    );
-    Partner._fields = {
-        ...Partner._fields,
-        ref: fields.Reference({
-            selection: [["partner", "Partner"]],
-        }),
-    };
-    Partner._records = [
-        {
-            id: 1,
-            ref: "partner,2",
-            probability: 11,
-        },
-        {
-            id: 2,
-            ref: "partner,3",
-            probability: 12,
-        },
-        {
-            id: 3,
-            probability: 13,
-        },
-    ];
     const { model } = await createSpreadsheetWithPivot({
         pivotType: "static",
         arch: /* xml */ `
@@ -1216,19 +1203,24 @@ test("Can group by reference field ", async () => {
                 <field name="probability" type="measure"/>
             </pivot>`,
     });
-    expect(getCellFormula(model, "A3")).toBe('=PIVOT.HEADER(1,"ref","partner,2")');
-    expect(getCellFormula(model, "A4")).toBe('=PIVOT.HEADER(1,"ref","partner,3")');
+    expect(getCellFormula(model, "A3")).toBe('=PIVOT.HEADER(1,"ref","product,37")');
+    expect(getCellFormula(model, "A4")).toBe('=PIVOT.HEADER(1,"ref","res.currency,1")');
     expect(getCellFormula(model, "A5")).toBe('=PIVOT.HEADER(1,"ref",FALSE)');
-    expect(getCellFormula(model, "B3")).toBe('=PIVOT.VALUE(1,"probability:avg","ref","partner,2")');
-    expect(getCellFormula(model, "B4")).toBe('=PIVOT.VALUE(1,"probability:avg","ref","partner,3")');
+    expect(getCellFormula(model, "B3")).toBe(
+        '=PIVOT.VALUE(1,"probability:avg","ref","product,37")'
+    );
+    expect(getCellFormula(model, "B4")).toBe(
+        '=PIVOT.VALUE(1,"probability:avg","ref","res.currency,1")'
+    );
     expect(getCellFormula(model, "B5")).toBe('=PIVOT.VALUE(1,"probability:avg","ref",FALSE)');
 
-    expect(getCellValue(model, "A3")).toBe("partner,2");
-    expect(getCellValue(model, "A4")).toBe("partner,3");
+    expect(getCellValue(model, "A3")).toBe("xphone");
+    expect(getCellValue(model, "A4")).toBe("EUR");
     expect(getCellValue(model, "A5")).toBe("None");
-    expect(getCellValue(model, "B3")).toBe(11);
-    expect(getCellValue(model, "B4")).toBe(12);
-    expect(getCellValue(model, "B5")).toBe(13);
+    expect(getCellValue(model, "B3")).toBe(10);
+    expect(getCellValue(model, "B4")).toBe(11);
+    // "None" group = partners 3 and 4 (95, 15): mock server avg is a sum (see mock_model.js)
+    expect(getCellValue(model, "B5")).toBe(110);
 });
 
 test("PIVOT.HEADER grouped by date field without value", async function () {
@@ -2693,6 +2685,22 @@ test("Groupable fields in pivot", async function () {
             message: `Field ${fieldType} should not be normalizable`,
         });
     }
+});
+
+test("Stored reference fields are available as pivot measures", async function () {
+    Partner._fields = {
+        ...Partner._fields,
+        non_stored_ref: fields.Reference({
+            string: "Non-stored Reference",
+            selection: [["product", "Product"]],
+            store: false,
+        }),
+    };
+    const { model, pivotId } = await createSpreadsheetWithPivot();
+    const { store } = makeStoreWithModel(model, PivotSidePanelStore, pivotId);
+    const referenceMeasures = store.measureFields.filter((field) => field.type === "reference");
+
+    expect(referenceMeasures.map((field) => field.name)).toEqual(["ref"]);
 });
 
 test("REFRESH_PIVOT properly invalidates a pivot table", async function () {

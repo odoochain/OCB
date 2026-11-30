@@ -165,8 +165,8 @@ class TestCustomizeView(common.HttpCase):
     def test_enabling_optional_template_with_editor(self):
         """ Ensure that a non-admin editor can enable a view """
         website = self.env['website'].search([], limit=1)
-        auth = {'login': 'test', 'password': 'testtest'}
-        user = self.env['res.users'].create({'name': 'test', **auth})
+        auth = {'login': 'test', 'password': 'test'}
+        user = self.env.ref('base.test_user')
         user.group_ids += self.env.ref('website.group_website_designer')
         View = self.env['ir.ui.view']
         default = View.create({
@@ -515,7 +515,7 @@ class TestViewSaving(TestViewSavingCommon):
         })
         view.with_context(lang='fr_FR').arch = "<div>Bonjour Monde</div>"
 
-        # delayed translations are enabled by default (SavePlugin.saveView uses it by default)
+        # delayed translations are enabled by default (WebsiteSavePlugin.saveElements uses it by default)
         view.with_context(delay_translations=True).save(value='<div>New World</div>', xpath='/div')
         self.assertEqual(
             view.with_context(lang='fr_FR').arch,
@@ -1677,6 +1677,7 @@ class Crawler(HttpCase):
             'arch': '<body>Arch is not relevant for this test</body>',
             'key': '_website_sale.products',
         }).with_context(load_all_views=True)
+        main_view_ref = f'{main_view._name},{main_view.id}'
 
         View.with_context(load_all_views=True).create({
             'name': 'Child View W1',
@@ -1693,7 +1694,7 @@ class Crawler(HttpCase):
         theme_view = self.env['theme.ir.ui.view'].with_context(install_filename='/testviews').create({
             'name': 'Products Theme Kea',
             'mode': 'extension',
-            'inherit_id': main_view,
+            'inherit_id': main_view_ref,
             'arch': '<xpath expr="//p" position="replace"><span>C</span></xpath>',
             'key': '_theme_kea_sale.products',
         })

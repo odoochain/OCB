@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 from freezegun import freeze_time
 
@@ -33,6 +33,7 @@ class TestTimesheetHolidays(TestCommonTimesheet):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls.env.company.country_id = cls.env.ref('base.us')
         cls.calendar_flexible_40_8 = cls.env['resource.calendar'].create({
             'name': 'Flexible Calendar 40h/week',
             'calendar_type': 'undefined',
@@ -56,7 +57,7 @@ class TestTimesheetHolidays(TestCommonTimesheet):
         self.internal_task_leaves = self.env.company.leave_timesheet_task_id
 
         self.hr_work_entry_type_with_ts = self.env['hr.work.entry.type'].sudo().create({
-            'name': 'Time Off Type with timesheet generation (absence)',
+            'name': 'Time Type with timesheet generation (absence)',
             'code': 'TOWITHTS',
             'requires_allocation': False,
             'request_unit': 'day',
@@ -65,7 +66,7 @@ class TestTimesheetHolidays(TestCommonTimesheet):
         })
 
         self.hr_work_entry_type_worked = self.env['hr.work.entry.type'].sudo().create({
-            'name': 'Time Off Type (worked time)',
+            'name': 'Time Type (worked time)',
             'code': 'TOWT',
             'requires_allocation': False,
             'count_as': 'working_time',
@@ -74,7 +75,7 @@ class TestTimesheetHolidays(TestCommonTimesheet):
         })
 
         self.hr_work_entry_type_half_day = self.env['hr.work.entry.type'].sudo().create({
-            'name': 'Time Off Type (half day)',
+            'name': 'Time Type (half day)',
             'code': 'LEAVEHALFDAY',
             'requires_allocation': False,
             'request_unit': 'half_day',
@@ -128,7 +129,7 @@ class TestTimesheetHolidays(TestCommonTimesheet):
         holiday.with_user(SUPERUSER_ID).unlink()
         self.assertFalse(timesheets.exists(), 'Timesheet should be deleted')
 
-        company = self.env['res.company'].create({"name": "new company"})
+        company = self.add_company('base.test_company', {"name": "new company"})
         self.empl_employee.write({
             "company_id": company.id,
         })
@@ -217,6 +218,10 @@ class TestTimesheetHolidays(TestCommonTimesheet):
             3) Check if there are five timesheets generated for time off and public
                holiday.4 timesheets should be linked to the time off and 1 for
                the public one.
+            4) Reconfigure the company's time off task and verify the old task
+               becomes writable while the new one becomes restricted.
+            5) Verify this still holds correctly in a multi-company environment,
+               including when the timeoff task has no company_id set.
         """
 
         leave_start_datetime = datetime(2022, 1, 24, 7, 0, 0, 0) # Monday
@@ -241,8 +246,8 @@ class TestTimesheetHolidays(TestCommonTimesheet):
         self.assertEqual(len(holiday.timesheet_ids), 4, '4 timesheets should be generated for this time off.')
 
         timesheets = self.env['account.analytic.line'].search([
-            ('date', '>=', leave_start_datetime),
-            ('date', '<=', leave_end_datetime),
+            ('date', '>=', leave_start_datetime.date()),
+            ('date', '<=', leave_end_datetime.date()),
             ('employee_id', '=', self.empl_employee.id),
         ])
 
@@ -262,6 +267,44 @@ class TestTimesheetHolidays(TestCommonTimesheet):
 
         self.assertEqual(len(timesheets.filtered('holiday_id')), 4, "4 timesheet should be linked to employee's timeoff")
         self.assertEqual(len(timesheets.filtered('global_leave_id')), 1, '1 timesheet should be linked to global leave')
+
+        new_time_off_task = self.env['project.task'].create({
+            'name': 'New Time off task',
+            'project_id': self.internal_project.id
+        })
+        self.env.company.leave_timesheet_task_id = new_time_off_task
+        # Should be able to create a timesheet on the previous time off task
+        self.env['account.analytic.line'].with_user(self.user_employee).create({
+            'name': "my timesheet",
+            'project_id': self.internal_project.id,
+            'task_id': self.internal_task_leaves.id,
+            'date': '2026-08-10',
+            'unit_amount': 8.0,
+        })
+
+        # should not able to create a timesheet in newly configured timeoff task
+        with self.assertRaises(UserError):
+            self.env['account.analytic.line'].with_user(self.user_employee).create({
+                'name': "my timesheet",
+                'task_id': new_time_off_task.id,
+                'date': '2026-08-10',
+                'unit_amount': 8.0,
+            })
+
+        company_b = self.add_company('base.test_company', {'name': 'Company B'})
+        self.user_employee.write({'company_ids': [(4, company_b.id)]})
+
+        time_off_task_company_b = company_b.leave_timesheet_task_id
+        time_off_task_company_b.company_id = False
+
+        # should not able to create timesheet in company b timeoff task
+        with self.assertRaises(UserError):
+            self.env['account.analytic.line'].with_user(self.user_employee).create({
+                'name': "my timesheet",
+                'task_id': time_off_task_company_b.id,
+                'date': '2026-08-10',
+                'unit_amount': 8.0,
+            })
 
     def test_delete_timesheet_after_new_holiday_covers_whole_timeoff(self):
         """ A timesheet created from a validated time off should be removed
@@ -309,12 +352,16 @@ class TestTimesheetHolidays(TestCommonTimesheet):
 
     def test_timeoff_task_creation_with_holiday_leave(self):
         """ Test the search method on is_timeoff_task"""
-        company = self.env['res.company'].create({"name": "new company"})
-        self.empl_employee.write({
-            "company_id": company.id,
-        })
+        company = self.add_company('base.test_company', {"name": "new company"})
+        self.empl_employee.write({'company_id': company.id})
+
+        # New company already has an auto-configured timeoff task
+        self.assertTrue(company.leave_timesheet_task_id)
+        self.assertTrue(company.leave_timesheet_task_id.is_timeoff_task)
+
         task_count = self.env['project.task'].search_count([('is_timeoff_task', '!=', False)])
         timesheet_count = self.env['account.analytic.line'].search_count([('holiday_id', '!=', False)])
+
         leave = self.Requests.with_user(SUPERUSER_ID).create({
             'name': 'Test Leave',
             'employee_id': self.empl_employee.id,
@@ -323,8 +370,13 @@ class TestTimesheetHolidays(TestCommonTimesheet):
             'request_date_to': datetime(2024, 6, 24),
         })
         leave.with_user(SUPERUSER_ID).action_approve()
+
+        # Approving the leave adds a timesheet, but should NOT change the
+        # task_count, since the task was already counted via config, not
+        # via the historical-timesheet query
         new_task_count = self.env['project.task'].search_count([('is_timeoff_task', '!=', False)])
-        self.assertEqual(task_count + 1, new_task_count)
+        self.assertEqual(task_count, new_task_count)
+
         new_timesheet_count = self.env['account.analytic.line'].search_count([('holiday_id', '!=', False)])
         self.assertEqual(timesheet_count + 1, new_timesheet_count)
 
@@ -556,3 +608,106 @@ class TestTimesheetHolidays(TestCommonTimesheet):
         for leave, expected_entries, expected_hours in validation_data:
             self.assertEqual(len(leave.timesheet_ids), expected_entries, f"{leave.name}: incorrect number of timesheet entries.")
             self.assertEqual(sum(leave.timesheet_ids.mapped('unit_amount')), expected_hours, f"{leave.name}: incorrect total timesheet hours.")
+
+    @freeze_time('2026-10-15')
+    def test_archive_employee_timesheet_with_leave(self):
+        """ Test that future timesheets linked to leaves are successfully deleted upon departure. """
+        Timesheet = self.env['account.analytic.line']
+        today = fields.Date.context_today(self.env.user)
+        yesterday = today - timedelta(days=1)
+        tomorrow = today + timedelta(days=1)
+        self.empl_employee.version_ids.sudo().write({
+            'date_version': today - timedelta(days=10),
+            'contract_date_start': today - timedelta(days=10),
+        })
+        global_leave = self.env['resource.calendar.leaves'].create({
+            'name': 'Test Public Holiday',
+            'date_from': tomorrow,
+            'date_to': tomorrow + timedelta(days=1),
+        })
+
+        leave_timesheet = Timesheet.create({
+            'project_id': self.project_customer.id,
+            'task_id': self.task1.id,
+            'name': 'Future Timesheet (With Leave)',
+            'unit_amount': 2,
+            'employee_id': self.empl_employee.id,
+            'date': tomorrow,
+            'global_leave_id': global_leave.id,
+        })
+
+        self.env['hr.employee.departure'].with_context(employee_termination=True).create({
+            'employee_id': self.empl_employee.id,
+            'departure_date': yesterday,
+            'dismissal_date': yesterday,
+        }).action_register()
+
+        self.assertFalse(leave_timesheet.exists(), "The timesheet should be safely unlinked from the leave and deleted.")
+
+    def test_holiday_with_calendar_timezone(self):
+        """
+        Tests that the timesheets for public holidays use the working schedule's company's timezone
+        """
+        self.env.company.tz = 'Asia/Dubai'
+        dubai_calendar = self.env['resource.calendar'].create({
+            'name': 'Dubai tz calendar',
+            'hours_per_day': 8.0,
+            'attendance_ids': [
+                (0, 0, {
+                    'dayofweek': str(day),
+                    'hour_from': 8.0,
+                    'hour_to': 16.0,
+                    'day_period': 'morning',
+                }) for day in range(5)
+            ]
+        })
+
+        self.empl_employee.resource_calendar_id = dubai_calendar.id
+        christmas = self.env['resource.calendar.leaves'].create({
+            'name': 'Christmas',
+            'calendar_id': dubai_calendar.id,
+            'date_from': datetime(2026, 12, 24, 4, 0, 0),
+            'date_to': datetime(2026, 12, 24, 8, 0, 0),
+        })
+        timesheet = self.env['account.analytic.line'].search([
+            ('global_leave_id', '=', christmas.id),
+            ('employee_id', '=', self.empl_employee.id),
+        ])
+        self.assertEqual(timesheet.unit_amount, 4.0, "The amount of leaves should use the company's timezone and not blindly take UTC")
+
+    def test_public_holiday_timesheet_date_flexible_employee_timezone(self):
+        """
+        Tests that a public holiday timesheet of a flexible employee is in the company's timezone
+        """
+        company = self.env['res.company'].create({"name": "new company", "tz": "Asia/Tokyo"})
+        calendar_flexible = self.env['resource.calendar'].create({
+            'name': 'Flexible Calendar',
+            'company_id': company.id,
+            'calendar_type': 'undefined',
+            'attendance_ids': [],
+            'hours_per_week': 7,
+            'hours_per_day': 7,
+        })
+        flexible_employee = self.env['hr.employee'].create({
+            'name': 'Flexible',
+            'company_id': company.id,
+            'resource_calendar_id': calendar_flexible.id,
+        })
+
+        _normal_leave, public_holiday = self.env['resource.calendar.leaves'].with_company(company).create([
+            {
+                'name': 'Normal Leave',
+                'date_from': datetime(2021, 1, 3, 15, 0, 0),
+                'date_to': datetime(2021, 1, 3, 15, 30, 0),
+            },
+            {
+                'name': 'Public Holiday',
+                'date_from': datetime(2021, 1, 10, 23, 45, 0),
+                'date_to': datetime(2021, 1, 11, 10, 0, 0),
+            },
+        ])
+        timesheet = self.env['account.analytic.line'].search([
+            ('employee_id', '=', flexible_employee.id),
+            ('global_leave_id', '=', public_holiday.id),
+        ])
+        self.assertEqual(timesheet.date, datetime(2021, 1, 11).date())

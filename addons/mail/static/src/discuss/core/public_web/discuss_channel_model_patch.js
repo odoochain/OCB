@@ -8,13 +8,12 @@ import { patch } from "@web/core/utils/patch";
 const discussChannelPatch = {
     setup() {
         super.setup(...arguments);
-        this.isLocallyPinned = false;
         this.onChange(
             () => [this.isLocallyPinned],
             function onChangeIsLocallyPinned() {
                 this.onPinStateUpdated();
             },
-            { immediate: true }
+            { immediate: true, initialRun: false }
         );
         this.lastSubChannelLoaded = fields.One("discuss.channel");
         this.loadSubChannelsDone = false;
@@ -26,7 +25,6 @@ const discussChannelPatch = {
                     tab.includesChannel(this)
                 );
             },
-            eager: true,
         });
         this.primaryMessagingMenuTab = this.computed(
             () =>
@@ -40,7 +38,6 @@ const discussChannelPatch = {
             compute() {
                 return this._computeMessagingMenuTabsWithCounter();
             },
-            eager: true,
         });
     },
     _computeMessagingMenuTabsWithCounter() {
@@ -73,12 +70,9 @@ const discussChannelPatch = {
     /** @param {string} description */
     async notifyDescriptionToServer(description) {
         this.description = description;
-        return this.store.env.services.orm.call(
-            "discuss.channel",
-            "channel_change_description",
-            [[this.id]],
-            { description }
-        );
+        return this.store.orm.call("discuss.channel", "channel_change_description", [[this.id]], {
+            description,
+        });
     },
     /**
      * @param {Object} [param0={}]
@@ -196,7 +190,7 @@ const discussChannelPatch = {
     },
     /** @override */
     _openChannel() {
-        if (this.store.discuss.isActive && !this.store.env.services.ui.isSmall) {
+        if (this.store.discuss.isActive && !this.store.ui.isSmall()) {
             this.setAsDiscussThread();
             return true;
         }

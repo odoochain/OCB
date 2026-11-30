@@ -1,13 +1,11 @@
 import {
-    click,
-    contains,
     defineMailModels,
     openFormView,
     start,
     startServer,
 } from "@mail/../tests/mail_test_helpers";
-import { describe, test } from "@odoo/hoot";
-import { serverState } from "@web/../tests/web_test_helpers";
+import { describe, test, waitFor } from "@odoo/hoot";
+import { contains, serverState } from "@web/../tests/web_test_helpers";
 
 describe.current.tags("desktop");
 defineMailModels();
@@ -27,13 +25,13 @@ test("simplest layout of a followed subtype", async () => {
     });
     await start();
     await openFormView("res.partner", serverState.partnerId);
-    await click(".o-mail-Followers-button");
-    await click("[title='Edit Notification Preferences']");
-    await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] label:text('TestSubtype')`
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains("[title='Edit Notification Preferences']:count(1)").click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] label:text('TestSubtype'):count(1)`
     );
-    await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:checked`
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:checked:count(1)`
     );
 });
 
@@ -51,10 +49,10 @@ test("simplest layout of a not followed subtype", async () => {
     });
     await start();
     await openFormView("res.partner", serverState.partnerId);
-    await click(".o-mail-Followers-button");
-    await click("[title='Edit Notification Preferences']");
-    await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked)`
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains("[title='Edit Notification Preferences']:count(1)").click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked):count(1)`
     );
 });
 
@@ -72,22 +70,22 @@ test("toggle follower subtype checkbox", async () => {
     });
     await start();
     await openFormView("res.partner", serverState.partnerId);
-    await click(".o-mail-Followers-button");
-    await click("[title='Edit Notification Preferences']");
-    await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked)`
-    );
-    await click(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']`
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains("[title='Edit Notification Preferences']:count(1)").click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked):count(1)`
     );
     await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:checked`
-    );
-    await click(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']`
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:count(1)`
+    ).click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:checked:count(1)`
     );
     await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked)`
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:count(1)`
+    ).click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked):count(1)`
     );
 });
 
@@ -110,28 +108,28 @@ test("follower subtype apply", async () => {
     });
     await start();
     await openFormView("res.partner", serverState.partnerId);
-    await click(".o-mail-Followers-button");
-    await click("[title='Edit Notification Preferences']");
-    await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId1}'] input[type='checkbox']:checked`
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains("[title='Edit Notification Preferences']:count(1)").click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId1}'] input[type='checkbox']:checked:count(1)`
+    );
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId2}'] input[type='checkbox']:not(:checked):count(1)`
     );
     await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId2}'] input[type='checkbox']:not(:checked)`
-    );
-    await click(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId1}'] input[type='checkbox']`
-    );
-    await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId1}'] input[type='checkbox']:not(:checked)`
-    );
-    await click(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId2}'] input[type='checkbox']`
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId1}'] input[type='checkbox']:count(1)`
+    ).click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId1}'] input[type='checkbox']:not(:checked):count(1)`
     );
     await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId2}'] input[type='checkbox']:checked`
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId2}'] input[type='checkbox']:count(1)`
+    ).click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId2}'] input[type='checkbox']:checked:count(1)`
     );
-    await click(".modal-footer button:text('Update')");
-    await contains(".o_notification:text('Notification preferences updated.')");
+    await contains(".modal-footer button:text('Update'):count(1)").click();
+    await waitFor(".o_notification:text('Notification preferences updated.'):count(1)");
 });
 
 test("unselecting all follower subtypes removes the follower", async () => {
@@ -149,18 +147,18 @@ test("unselecting all follower subtypes removes the follower", async () => {
     });
     await start();
     await openFormView("res.partner", serverState.partnerId);
-    await contains(".o-mail-Followers-counter:text('1')");
-    await click(".o-mail-Followers-button");
-    await click("[title='Edit Notification Preferences']");
-    await click(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']`
-    );
+    await waitFor(".o-mail-Followers-counter:text('1'):count(1)");
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains("[title='Edit Notification Preferences']:count(1)").click();
     await contains(
-        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked)`
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:count(1)`
+    ).click();
+    await waitFor(
+        `.o-mail-FollowerSubtypeDialog-subtype[data-follower-subtype-id='${subtypeId}'] input[type='checkbox']:not(:checked):count(1)`
     );
-    await click(".modal-footer button:text('Update')");
-    await contains(".o_notification:text('You are no longer following this record.')");
-    await contains(".o-mail-Followers-counter:text('0')");
+    await contains(".modal-footer button:text('Update'):count(1)").click();
+    await waitFor(".o_notification:text('You are no longer following this record.'):count(1)");
+    await waitFor(".o-mail-Followers-counter:text('0'):count(1)");
 });
 
 test("internal subtypes are only listed for internal followers", async () => {
@@ -184,17 +182,21 @@ test("internal subtypes are only listed for internal followers", async () => {
     ]);
     await start();
     await openFormView("res.partner", threadId);
-    await click(".o-mail-Followers-button");
-    await click(".o-mail-Follower:has(:text('Employee')) [title='Edit Notification Preferences']");
-    await contains(".o-mail-FollowerSubtypeDialog-subtype", { count: 3 });
-    await contains(".o-mail-FollowerSubtypeDialog-subtype:eq(0) label:text('Messages')");
-    await contains(".o-mail-FollowerSubtypeDialog-subtype:eq(1) label:text('Notes')");
-    await contains(".o-mail-FollowerSubtypeDialog-subtype:eq(2) label:text('Activities')");
-    await click(".o-mail-FollowerSubtypeDialog button:text('Discard')");
-    await click(".o-mail-Followers-button");
-    await click(".o-mail-Follower:has(:text('Customer')) [title='Edit Notification Preferences']");
-    await contains(".o-mail-FollowerSubtypeDialog-subtype", { count: 1 });
-    await contains(".o-mail-FollowerSubtypeDialog-subtype:eq(0) label:text('Messages')");
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains(
+        ".o-mail-Follower:has(:text('Employee')) [title='Edit Notification Preferences']:count(1)"
+    ).click();
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:count(3)");
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:eq(0) label:text('Messages'):count(1)");
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:eq(1) label:text('Notes'):count(1)");
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:eq(2) label:text('Activities'):count(1)");
+    await contains(".o-mail-FollowerSubtypeDialog button:text('Discard'):count(1)").click();
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains(
+        ".o-mail-Follower:has(:text('Customer')) [title='Edit Notification Preferences']:count(1)"
+    ).click();
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:count(1)");
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:eq(0) label:text('Messages'):count(1)");
 });
 
 test("'All Notifications' checkbox toggles every subtype and reflects partial selection", async () => {
@@ -210,32 +212,30 @@ test("'All Notifications' checkbox toggles every subtype and reflects partial se
         `.o-mail-FollowerSubtypeDialog-subtype:eq(${index}) input[type='checkbox']`;
     await start();
     await openFormView("res.partner", serverState.partnerId);
-    await click(".o-mail-Followers-button");
-    await click("[title='Edit Notification Preferences']");
+    await contains(".o-mail-Followers-button:enabled:count(1)").click();
+    await contains("[title='Edit Notification Preferences']:count(1)").click();
     // internal follower of a res.partner: the 3 default subtypes, none followed
-    await contains(".o-mail-FollowerSubtypeDialog-subtype", { count: 3 });
-    await contains(".o-mail-FollowerSubtypeDialog-subtype:eq(0) label:text('Messages')");
-    await contains(".o-mail-FollowerSubtypeDialog-subtype:eq(1) label:text('Notes')");
-    await contains(".o-mail-FollowerSubtypeDialog-subtype:eq(2) label:text('Activities')");
-    await contains(`${all}:not(:checked):not(:indeterminate)`);
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:count(3)");
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:eq(0) label:text('Messages'):count(1)");
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:eq(1) label:text('Notes'):count(1)");
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype:eq(2) label:text('Activities'):count(1)");
+    await waitFor(`${all}:not(:checked):not(:indeterminate):count(1)`);
     // checking it selects every subtype
-    await click(all);
-    await contains(`${all}:checked:not(:indeterminate)`);
-    await contains(".o-mail-FollowerSubtypeDialog-subtype input[type='checkbox']:checked", {
-        count: 3,
-    });
+    await contains(all).click();
+    await waitFor(`${all}:checked:not(:indeterminate):count(1)`);
+    await waitFor(".o-mail-FollowerSubtypeDialog-subtype input[type='checkbox']:checked:count(3)");
     // unchecking it unselects every subtype
-    await click(all);
-    await contains(`${all}:not(:checked):not(:indeterminate)`);
-    await contains(".o-mail-FollowerSubtypeDialog-subtype input[type='checkbox']:not(:checked)", {
-        count: 3,
-    });
+    await contains(all).click();
+    await waitFor(`${all}:not(:checked):not(:indeterminate):count(1)`);
+    await waitFor(
+        ".o-mail-FollowerSubtypeDialog-subtype input[type='checkbox']:not(:checked):count(3)"
+    );
     // selecting only some subtypes shows the intermediate state
-    await click(subtype(0));
-    await contains(`${all}:indeterminate:not(:checked)`);
-    await click(subtype(1));
-    await contains(`${all}:indeterminate:not(:checked)`);
+    await contains(subtype(0)).click();
+    await waitFor(`${all}:indeterminate:not(:checked):count(1)`);
+    await contains(subtype(1)).click();
+    await waitFor(`${all}:indeterminate:not(:checked):count(1)`);
     // selecting the last one checks it
-    await click(subtype(2));
-    await contains(`${all}:checked:not(:indeterminate)`);
+    await contains(subtype(2)).click();
+    await waitFor(`${all}:checked:not(:indeterminate):count(1)`);
 });

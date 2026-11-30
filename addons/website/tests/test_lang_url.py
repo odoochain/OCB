@@ -5,17 +5,22 @@ import lxml.html
 from urllib.parse import urlparse
 
 from odoo.addons.http_routing.tests.common import MockRequest
+from odoo.addons.website.tests.common import set_url_code
 from odoo.tests import HttpCase, tagged
 
 
 class TestLangUrlCommon(HttpCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        set_url_code(cls.env.ref('base.lang_fr'))
+
     def setUp(self):
         super().setUp()
 
         # Simulate multi lang without loading translations
         self.website = self.env.ref('base.default_website')
         self.lang_fr = self.env['res.lang']._activate_lang('fr_FR')
-        self.lang_fr.write({'url_code': 'fr'})
         self.website.language_ids = self.env.ref('base.lang_en') + self.lang_fr
         self.website.default_lang_id = self.env.ref('base.lang_en')
 
@@ -120,6 +125,42 @@ class TestLangUrl(TestLangUrlCommon):
         res = self.url_open('/_not_a_lang', allow_redirects=False)
         self.assertEqual(res.status_code, 404, "Should not consider /_not_a_lang as a lang")
         self.assertURLEqual(res.url, '/_not_a_lang', "Should use /_not_a_lang as the path and not a lang")
+
+    def test_08_translation_hash_in_session_info(self):
+        """ Once cached, the session info gives the hash of the translations
+        served by /website/translations, so the client doesn't need to fetch
+        them when its cached version is up to date. On a cold cache, the page
+        doesn't compute it: the client gets no hash and fetches them. """
+        def get_session_info(url):
+            r = self.url_open(url)
+            self.assertEqual(r.status_code, 200)
+            for line in r.text.splitlines():
+                _, match, session_info_str = line.partition('odoo.__session_info__ = ')
+                if match:
+                    return json.loads(session_info_str[:-1])
+            raise ValueError('Session info not found in web page')
+
+        for url, lang in [('/contactus', 'en_US'), ('/fr/contactus', 'fr_FR')]:
+            with self.subTest(lang=lang):
+                self.env.transaction.invalidate_ormcache()
+                session_info = get_session_info(url)
+                self.assertEqual(session_info['bundle_params']['lang'], lang)
+                self.assertEqual(session_info['translation_hash'], '')
+
+                r = self.url_open('/website/translations', params={'lang': lang})
+                self.assertEqual(get_session_info(url)['translation_hash'], r.json()['hash'])
+
+    def test_09_localized_url(self):
+        page = self.env.ref('website.contactus_page')
+        base_url = self.website.get_base_url()
+        with MockRequest(self.env, website=self.website) as request:
+            self.assertEqual(page.with_env(request.env)._get_localized_absolute_url(), f'{base_url}/contactus')
+        with MockRequest(self.env, website=self.website, context={'lang': 'fr_FR'}) as request:
+            self.assertEqual(page.with_env(request.env)._get_localized_absolute_url(), f'{base_url}/fr/contactus')
+        # The current website gives the domain, not the record's website
+        website_2 = self.env['website'].create({'name': 'Website 2', 'domain': 'https://site2.example'})
+        with MockRequest(self.env, website=website_2) as request:
+            self.assertEqual(page.with_env(request.env)._get_localized_absolute_url(), 'https://site2.example/contactus')
 
 
 @tagged('-at_install', 'post_install')
@@ -285,6 +326,12 @@ class TestTranslateUrl(TestLangUrl):
         self.assertEqual(r.history[0].status_code, 303)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.url, self.base + '/fr' + name_homepage_url_fr)
+
+    def test_update_field_translations_empty_url(self):
+        """ Test that clearing a translated page URL falls back to the source URL. """
+        self.page.update_field_translations('url', {'fr_FR': None})
+
+        self.assertEqual(self.page.with_context(lang='fr_FR').url, self.page.url)
 
     def test_translate_url_exists_in_other_language(self):
         # It should be possible to translate the url of a page with a url that

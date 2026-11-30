@@ -17,14 +17,7 @@ from odoo.tools.intervals import Intervals
 class HrEmployee(models.Model):
     _inherit = 'hr.employee'
 
-    def _get_leave_manager_domain(self):
-        return "[('share', '=', False), ('company_ids', 'in', company_id), ('role', 'in', ['regular_user', 'group_system']), ('all_group_ids', 'in', %s)]" % self.env.ref('hr_holidays.group_hr_holidays_employee').id
-    leave_manager_id = fields.Many2one(
-        'res.users', string='Time Off Approver',
-        compute='_compute_leave_manager', store=True, readonly=False,
-        domain=_get_leave_manager_domain,
-        help='Select the user responsible for approving "Time Off" of this employee.\n'
-             'If empty, the approval is done by an Administrator or Approver (determined in settings/users).')
+    leave_manager_id = fields.Many2one(readonly=False, related='version_id.leave_manager_id', inherited=True)
     current_work_entry_type_id = fields.Many2one('hr.work.entry.type', compute='_compute_current_work_entry_type_id', string="Current Time Type",
                                        groups="hr.group_hr_user")
     current_leave_state = fields.Selection(compute='_compute_leave_status', string="Current Time Off Status",
@@ -49,7 +42,7 @@ class HrEmployee(models.Model):
         ('presence_holiday_absent', 'On leave'),
         ('presence_holiday_present', 'Present but on leave')])
     member_of_department = fields.Boolean('Member of Department', compute='_compute_member_of_department', search='_search_part_of_department')
-    hr_responsible_id = fields.Many2one(domain=lambda self: self.env['hr.version']._get_hr_responsible_domain())
+    hr_responsible_id = fields.Many2one(ui_domain=lambda self: self.env['hr.version']._get_hr_responsible_domain())
     leave_ids = fields.One2many('hr.leave', 'employee_id', groups="hr.group_hr_user")
 
     def _compute_current_work_entry_type_id(self):
@@ -92,7 +85,7 @@ class HrEmployee(models.Model):
     def _compute_allocation_remaining_display(self):
         current_date = date.today()
         allocations = self.env['hr.leave.allocation'].search([('employee_id', 'in', self.ids)])
-        leaves_taken = self._get_consumed_leaves(allocations.work_entry_type_id)[0]
+        leaves_taken, leaves_to_recheck = self._get_consumed_leaves(allocations.work_entry_type_id)
         for employee in self:
             employee_remaining_leaves = 0
             employee_max_leaves = 0
@@ -100,30 +93,46 @@ class HrEmployee(models.Model):
                 if not work_entry_type.requires_allocation or work_entry_type.hide_on_dashboard or not work_entry_type.active:
                     continue
                 primary_unit = 'hours' if work_entry_type.unit_of_measure == 'hour' else 'days'
+                has_current_allocation = False
                 for allocation in leaves_taken[employee][work_entry_type]:
                     if allocation and allocation.date_from <= current_date\
                             and (not allocation.date_to or allocation.date_to >= current_date):
+                        has_current_allocation = True
                         virtual_remaining_leaves = leaves_taken[employee][work_entry_type][allocation][f'{primary_unit}_virtual_remaining_leaves']
                         employee_remaining_leaves += virtual_remaining_leaves\
                             if work_entry_type.unit_of_measure == 'day'\
                             else virtual_remaining_leaves / (employee.resource_calendar_id.hours_per_day or HOURS_PER_DAY)
                         employee_max_leaves += allocation.number_of_days
+                if has_current_allocation:
+                    # subtract the future leaves linked to an accrual plan
+                    to_recheck_leaves = leaves_to_recheck[employee][work_entry_type]['to_recheck_leaves']
+                    hours_per_day = employee.resource_calendar_id.hours_per_day or HOURS_PER_DAY
+                    if work_entry_type.unit_of_measure == 'day':
+                        leaves_to_subtract = sum(to_recheck_leaves.mapped('number_of_days'))
+                    else:
+                        leaves_to_subtract = sum(to_recheck_leaves.mapped('number_of_hours')) / hours_per_day
+                    employee_remaining_leaves -= leaves_to_subtract
             employee.allocation_remaining_display = "%g" % float_round(employee_remaining_leaves, precision_digits=2)
             employee.allocation_display = "%g" % float_round(employee_max_leaves, precision_digits=2)
 
     def _compute_presence_icon(self):
         super()._compute_presence_icon()
-        dayfield = self._get_current_day_location_field()
         for employee in self:
-            today_employee_location_id = employee.sudo().exceptional_location_id or employee[dayfield]
             if employee.is_absent:
                 employee.hr_icon_display = f'presence_holiday_{"absent" if employee.hr_presence_state != "present" else "present"}'
-            elif today_employee_location_id:
-                employee.hr_icon_display = f'presence_{today_employee_location_id.location_type}'
             employee.show_hr_icon_display = True
 
     @api.model
     def _get_first_working_interval_batch(self, min_dts):
+        """Return the start of the first work interval of each employee after a datetime.
+
+        Looks up to two years ahead, in the calendars of the versions in contract, then in the
+        current calendar.
+
+        :param dict min_dts: ``{employee_id: naive UTC datetime}``
+        :return: ``{employee_id: naive UTC datetime}``, without the employees who never work
+        :rtype: dict
+        """
         # find the first working interval after a given date
         if not min_dts:
             return min_dts
@@ -199,6 +208,12 @@ class HrEmployee(models.Model):
         return result
 
     def _compute_leave_status(self):
+        """Compute the time off status of the employees now.
+
+        ``leave_date_from``, ``current_leave_state`` and ``is_absent`` come from the validated
+        time off in progress; ``leave_date_to`` is the day the employee is back: the first
+        working day after the end of that time off or of the public holiday in progress.
+        """
         # Used SUPERUSER_ID to forcefully get status of other user's leave, to bypass record rule
         now = fields.Datetime.now()
         holidays = self.env['hr.leave'].sudo().search([
@@ -262,16 +277,6 @@ class HrEmployee(models.Model):
             employee.current_leave_state = emp_holidays[0].state
             employee.is_absent = any(e_h.work_entry_type_id.count_as == 'absence' for e_h in emp_holidays)
 
-    @api.depends('parent_id')
-    def _compute_leave_manager(self):
-        for employee in self:
-            previous_manager = employee._origin.parent_id.user_id
-            manager = employee.parent_id.user_id
-            if manager and employee.leave_manager_id and employee.leave_manager_id == previous_manager:
-                employee.leave_manager_id = manager
-            elif not employee.leave_manager_id:
-                employee.leave_manager_id = False
-
     def _compute_show_leaves(self):
         show_leaves = self.env.user.has_group('hr_holidays.group_hr_holidays_user')
         for employee in self:
@@ -308,6 +313,7 @@ class HrEmployee(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list):
+        """Default the time off approver to the manager's user and give it the approver group."""
         if self.env.context.get('salary_simulation'):
             return super().create(vals_list)
         approver_group = self.env.ref('hr_holidays.group_hr_holidays_responsible', raise_if_not_found=False)
@@ -323,6 +329,13 @@ class HrEmployee(models.Model):
         return super().create(vals_list)
 
     def write(self, vals):
+        """Keep the time off approver and the pending requests in sync with the employee.
+
+        The time off approver follows the manager when it was the previous manager's user,
+        the approver group is granted to new approvers and removed from former ones, and a new
+        department is copied on the requests to approve or in the future. The approver group and
+        the requests only follow the current version of the employees.
+        """
         values = vals
         # Prevent the resource calendar of leaves to be updated by a write to
         # employee. When this module is enabled the resource calendar of
@@ -334,10 +347,13 @@ class HrEmployee(models.Model):
                 to_change = self.filtered(lambda e: e.leave_manager_id and e.leave_manager_id == e.parent_id.user_id)
                 to_change.write({'leave_manager_id': values.get('leave_manager_id', manager.id)})
 
+        # A manager or an approver set on another version than the current one (e.g. a future one) only takes effect
+        # on the approvers and the pending requests when that version becomes the current one
+        current_version_employees = self.filtered(lambda e: e.version_id == e.current_version_id)
         old_managers = self.env['res.users']
         if 'leave_manager_id' in values:
             old_managers = self.mapped('leave_manager_id')
-            if values['leave_manager_id']:
+            if values['leave_manager_id'] and current_version_employees:
                 leave_manager = self.env['res.users'].browse(values['leave_manager_id'])
                 old_managers -= leave_manager
                 approver_group = self.env.ref('hr_holidays.group_hr_holidays_responsible', raise_if_not_found=False)
@@ -375,14 +391,14 @@ class HrEmployee(models.Model):
                 '|',
                 ('state', '=', 'confirm'),
                 ('date_from', '>', today_date),
-                ('employee_id', 'in', self.ids),
+                ('employee_id', 'in', current_version_employees.ids),
             ])
             holidays.write(hr_vals)
             if values.get('parent_id') is not None:
                 hr_vals['manager_id'] = values['parent_id']
             allocations = self.env['hr.leave.allocation'].sudo().search([
                 ('state', '=', 'confirm'),
-                ('employee_id', 'in', self.ids),
+                ('employee_id', 'in', current_version_employees.ids),
             ])
             allocations.write(hr_vals)
         return res
@@ -410,13 +426,17 @@ class HrEmployee(models.Model):
             'domain': [('employee_id', 'in', self.ids)],
             'context': {
                 'employee_id': self.ids,
-                'search_default_filter_date_from': 1,
                 'search_default_group_date_from': 1,
                 'default_employee_id': self.id,
             },
         }
 
     def get_mandatory_days(self, start_date, end_date):
+        """Return the colors of the mandatory days of the employee (or of the user's employee).
+
+        :return: ``{'YYYY-MM-DD': color}``
+        :rtype: dict
+        """
         all_days = {}
 
         self = self or self.env.user.employee_id
@@ -431,6 +451,14 @@ class HrEmployee(models.Model):
 
     @api.model
     def get_special_days_data(self, date_start, date_end):
+        """Return the mandatory days and public holidays of the contextual employee.
+
+        Used by the calendar views.
+
+        :return: ``{'mandatoryDays': [...], 'bankHolidays': [...]}``, see
+            :meth:`get_mandatory_days_data` and :meth:`get_public_holidays_data`
+        :rtype: dict
+        """
         return {
             'mandatoryDays': self.get_mandatory_days_data(date_start, date_end),
             'bankHolidays': self.get_public_holidays_data(date_start, date_end),
@@ -438,6 +466,11 @@ class HrEmployee(models.Model):
 
     @api.model
     def get_public_holidays_data(self, date_start, date_end):
+        """Return the public holidays of the contextual employee as calendar events.
+
+        :return: list of dicts (``id``, ``title``, ``start``, ``end``, ``isAllDay``, ...)
+        :rtype: list
+        """
         self = self._get_contextual_employee()
         employee_tz = ZoneInfo(self._get_tz() if self else self.env.user.tz or 'UTC')
         public_holidays = self._get_public_holidays(date_start, date_end).sorted('date_from')
@@ -454,15 +487,25 @@ class HrEmployee(models.Model):
 
     @api.model
     def get_time_off_dashboard_data(self, target_date=None):
+        """Return the data of the time off dashboard of the contextual employee.
+
+        :param target_date: date of the balances, today by default
+        :return: ``{'allocation_data', 'allocations_number'}``, ``allocation_data`` being the
+            result of
+            ``hr.work.entry.type.get_allocation_data_request()``
+        :rtype: dict
+        """
         return {
-            'has_future_allocation': self.env['hr.work.entry.type'].has_future_allocation(),
-            'has_accrual_allocation': self.env['hr.work.entry.type'].has_accrual_allocation(),
             'allocation_data': self.env['hr.work.entry.type'].get_allocation_data_request(target_date, False),
             'allocations_number': self.get_allocations_number(),
         }
 
     @api.model
     def get_allocations_number(self):
+        """Return the number of allocations of the contextual employee waiting for approval.
+
+        :rtype: int
+        """
         employee = self._get_contextual_employee()
         allocations = self.env['hr.leave.allocation'].search([
             ('employee_id', '=', employee.id),
@@ -471,6 +514,12 @@ class HrEmployee(models.Model):
         return len(allocations)
 
     def _get_public_holidays(self, date_start, date_end):
+        """Return the public holidays of the employee's company and calendar within a period.
+
+        :param date_start: start of the period
+        :param date_end: end of the period
+        :rtype: resource.calendar.leaves
+        """
         domain = [
             ('resource_id', '=', False),
             ('company_id', '=', self.company_id.id or self.env.company.id),
@@ -485,6 +534,11 @@ class HrEmployee(models.Model):
 
     @api.model
     def get_mandatory_days_data(self, date_start, date_end):
+        """Return the mandatory days of the contextual employee as calendar events.
+
+        :return: list of dicts (``id``, ``title``, ``start``, ``end``, ``colorIndex``, ...)
+        :rtype: list
+        """
         self_with_context = self._get_contextual_employee()
         if isinstance(date_start, str):
             date_start = datetime.fromisoformat(date_start).replace(tzinfo=None)
@@ -509,6 +563,16 @@ class HrEmployee(models.Model):
         } for sd in mandatory_days]
 
     def _get_mandatory_days(self, start_date, end_date):
+        """Return the mandatory days applying to the employee within a period.
+
+        A mandatory day applies when it is in the employee's company and has no calendar or the
+        employee's calendar, no job or the employee's job, and no department or the employee's
+        department or one of its parents.
+
+        :param datetime.date start_date: first day
+        :param datetime.date end_date: last day
+        :rtype: hr.leave.mandatory.day
+        """
         domain = [
             ('start_date', '<=', end_date),
             ('end_date', '>=', start_date),
@@ -536,6 +600,12 @@ class HrEmployee(models.Model):
 
     @api.model
     def _get_contextual_employee(self):
+        """Return the employee of the context, or the user's employee.
+
+        The context keys ``employee_id`` and ``default_employee_id`` are read in this order.
+
+        :rtype: hr.employee
+        """
         ctx = self.env.context
         if self.env.context.get('employee_id') is not None:
             return self.browse(ctx.get('employee_id'))
@@ -544,14 +614,49 @@ class HrEmployee(models.Model):
         return self.env.user.employee_id
 
     def _get_consumed_leaves(self, work_entry_types, target_date=False, ignore_future=False, precomputed_allocations={}, same_year_only=False):
-        """ The unit of the value returned in the dict is defined by the matching allocation.work_entry_type.unit_of_measure
-            :param precomputed_allocations: this method won't call `_get_additionnal_future_leaves_on` for
-            the allocations contained by this variable (they are considered to be already updated for 'target_date')
-            :param same_year_only: only take into account leaves whose `date_from` falls within `target_date`'s year
+        """Compute, per allocation, the time off taken and the balance of the employees.
+
+        The requests to approve or approved (``'confirm'``, ``'validate1'``, ``'validate'``) of
+        the given types are deducted from the validated allocations covering them, in this
+        order: allocations with an end date (the earliest first), accrual allocations, then the
+        others. Requests starting after ``target_date`` while an accrual allocation runs are not
+        deducted but rechecked against the future accrual. The amounts are in the
+        ``unit_of_measure`` of each type. Requests listed in the context key
+        ``ignored_leave_ids`` are ignored. Requests of other types can be deducted from the
+        allocations of a type, see
+        :meth:`~odoo.addons.hr_holidays.models.hr_work_entry_type.HrWorkEntryType._get_allocation_work_entry_type_per_leave_type`.
+
+        :param work_entry_types: ``hr.work.entry.type`` records to consider
+        :param datetime.date target_date: date of the balance, today by default; the accrual
+            allocations include what they will have accrued by then
+        :param bool ignore_future: only consider requests starting by ``target_date`` and no
+            future accrual
+        :param dict precomputed_allocations: ``{allocation: allocation_data}`` already computed
+            for ``target_date`` (see ``hr.leave.allocation._process_accrual_plans()``), used as
+            is
+        :param bool same_year_only: only consider requests starting in the year of
+            ``target_date``
+        :return: ``(consumed, to_recheck)``:
+
+            - ``consumed[employee][work_entry_type][allocation]`` is a dict with the keys
+              ``<unit>_max_leaves``, ``<unit>_accrual_bonus`` (accrual granted by
+              ``target_date``), ``<unit>_leaves_taken`` and ``<unit>_remaining_leaves`` (approved
+              requests only), ``<unit>_virtual_leaves_taken`` and
+              ``<unit>_virtual_remaining_leaves`` (all requests), where ``<unit>`` is ``days`` or
+              ``hours`` after the type's unit, plus ``<other unit>_taken`` and
+              ``<other unit>_remaining`` in the other unit. Types without allocation use the key
+              ``False`` instead of an allocation.
+            - ``to_recheck[employee][work_entry_type]`` is a dict with ``excess_days``
+              (``{date: {'amount', 'is_virtual', 'leave_id'}}``, the time not covered by any
+              allocation), ``to_recheck_leaves`` (the future requests not deducted) and
+              ``exceeding_duration`` (negative or zero, what the future accrual will miss to cover
+              them).
+        :rtype: tuple
         """
         employees = self or self._get_contextual_employee()
+        allocation_type_per_leave_type = work_entry_types._get_allocation_work_entry_type_per_leave_type()
         leaves_domain = [
-            ('work_entry_type_id', 'in', work_entry_types.ids),
+            ('work_entry_type_id', 'in', [leave_type.id for leave_type in allocation_type_per_leave_type]),
             ('employee_id', 'in', employees.ids),
             ('state', 'in', ['confirm', 'validate1', 'validate']),
         ]
@@ -568,7 +673,7 @@ class HrEmployee(models.Model):
         leaves = self.env['hr.leave'].search(leaves_domain)
         leaves_per_employee_type = defaultdict(lambda: defaultdict(lambda: self.env['hr.leave']))
         for leave in leaves:
-            leaves_per_employee_type[leave.employee_id][leave.work_entry_type_id] |= leave
+            leaves_per_employee_type[leave.employee_id][allocation_type_per_leave_type[leave.work_entry_type_id]] |= leave
 
         allocations = self.env['hr.leave.allocation'].with_context(active_test=False).search([
             ('employee_id', 'in', employees.ids),
@@ -724,13 +829,11 @@ class HrEmployee(models.Model):
                         counter['data'][allocation]['remaining_leaves'] -= allocated_time
                     return remaining - allocated_time
 
-                allocations_with_date_to = allocations_per_employee_type[employee][work_entry_type].filtered('date_to')
-                allocations_without_date_to = allocations_per_employee_type[employee][work_entry_type] - allocations_with_date_to
+                allocations_with_date_to, accrual_allocations, other_allocations = allocations_per_employee_type[employee][work_entry_type].partitioned(
+                    'date_to', 'accrual_plan_id',
+                )
                 # Defines the order in which allocation will be used to take the leaves in priority
-                sorted_leave_allocations = (
-                    allocations_with_date_to.sorted(key='date_to') +
-                    allocations_without_date_to.filtered('accrual_plan_id') +
-                    allocations_without_date_to.filtered(lambda alloc: not alloc.accrual_plan_id))
+                sorted_leave_allocations = allocations_with_date_to.sorted(key='date_to') + accrual_allocations + other_allocations
 
                 for leave in leaves_per_employee_type[employee][work_entry_type].sorted('date_from'):
                     if leave.date_from.date() > target_date and sorted_leave_allocations.filtered(lambda a:
@@ -830,7 +933,12 @@ class HrEmployee(models.Model):
         return (allocations_leaves_consumed, to_recheck_leaves_per_work_entry_type)
 
     def _get_hours_per_day(self, date_from):
-        ''' Return 24H to handle the case of Fully Flexible (ones without a working calendar)'''
+        """Return the hours per day of the employee's calendar on ``date_from``.
+
+        24 for a fully flexible calendar, 0 on an empty recordset. Single employee.
+
+        :rtype: float
+        """
         if not self:
             return 0
         calendars = self._get_calendars(date_from)
@@ -839,19 +947,25 @@ class HrEmployee(models.Model):
 
     def _store_avatar_card_fields(self, res: Store.FieldList):
         super()._store_avatar_card_fields(res)
-        res.attr("leave_date_to")
+        res.attr("leave_date_to", version=False)
 
     def _store_im_status_fields(self, res: Store.FieldList):
         super()._store_im_status_fields(res)
-        res.attr("leave_date_to")
+        res.attr("leave_date_to", version=False)
 
     def _get_hours_for_date(self, target_date, day_period=None, count_non_working_days=False):
-        """
-        An instance method on a calendar to get the start and end float hours for a given date.
-        :param target_date: The date to find working hours.
-        :param day_period: Optional string ('morning', 'afternoon') to filter for half-days.
-        :param count_non_working_days: Optional Boolean to treat non-working days as full working days
-        :return: A tuple of floats (hour_from, hour_to).
+        """Return the local hours a working day of the employee starts and ends at.
+
+        From the schedule of the version on ``target_date`` (the company's schedule on an empty
+        recordset). A day off borrows the hours of the nearest working day, the day after
+        first; a fully flexible schedule returns ``(0, 24)``. Duration-based attendances, flexible
+        schedules and ``count_non_working_days`` give the hours per day centered on noon.
+
+        :param datetime.date target_date: the day
+        :param str day_period: ``'morning'`` or ``'afternoon'`` to get the hours of a half day
+        :param bool count_non_working_days: treat days off as working days
+        :return: ``(hour_from, hour_to)`` as float hours
+        :rtype: tuple
         """
         if self:
             self.ensure_one()
@@ -908,6 +1022,14 @@ class HrEmployee(models.Model):
         return around_noon(hours_a_day)
 
     def _adjust_leaves(self, leave_intervals):
+        """Extend the leave intervals of time off by day or half day to whole days or halves.
+
+        A time off by day covers its days from midnight to midnight, a half day from midnight or
+        noon to noon or midnight.
+
+        :param Intervals leave_intervals: leave intervals of one employee
+        :rtype: Intervals
+        """
         adjusted_leaves = Intervals([])
         for (start, stop, leave) in leave_intervals:
             tz = start.tzinfo

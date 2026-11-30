@@ -66,8 +66,7 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
         domain = self._get_domain(date_start, date_stop, config_ids, session_ids, **kwargs)
 
         all_orders = self.env['pos.order'].search(domain)
-        orders = all_orders.filtered(lambda o: o.state != 'cancel')
-        cancel_orders = all_orders - orders
+        orders, cancel_orders = all_orders.partitioned(lambda o: o.state != 'cancel')
         PosSession = self.env['pos.session']
 
         if config_ids:
@@ -212,10 +211,14 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
                     p['count'] = True
                     continue
 
-                move = session.correction_move_ids
+                # A session has one correction move per bank payment method with a closing difference
+                pm = PosPaymentMethod.browse(p['id'])
+                pm_names = {pm.with_context(lang=lang).name for lang, _name in self.env['res.lang'].get_installed()}
+                move = session.correction_move_ids.filtered(
+                    lambda m: m.journal_id == pm.journal_id and pm_names.intersection(m.line_ids.mapped('name'))
+                )[:1]
 
                 if move:
-                    pm = PosPaymentMethod.browse(p['id'])
                     loss = any(l.account_id == pm.journal_id.loss_account_id for l in move.line_ids)
                     profit = any(l.account_id == pm.journal_id.profit_account_id for l in move.line_ids)
 

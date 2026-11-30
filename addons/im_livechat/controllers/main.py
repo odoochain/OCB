@@ -108,7 +108,9 @@ class LivechatController(http.Controller):
 
         chatbot_script = operator_info['chatbot_script']
         is_chatbot_script = operator_info['operator_model'] == 'chatbot.script'
-        non_persisted_channel_params, persisted_channel_params = self.env['discuss.channel']._process_extra_channel_params(**kwargs)
+        non_persisted_channel_params, persisted_channel_params = self.env['discuss.channel']._process_extra_channel_params(
+            livechat_channel=livechat_channel, **kwargs
+        )
 
         if not persisted:
             channel_id = -1  # only one temporary thread at a time, id does not matter.
@@ -181,8 +183,8 @@ class LivechatController(http.Controller):
                 channel,
                 lambda res: (
                     res.from_method("_store_channel_fields"),
-                    res.attr("isLoaded", not is_chatbot_script),
-                    res.attr("scrollUnread", False),
+                    res.attr("isLoaded", not is_chatbot_script, version=False),
+                    res.attr("scrollUnread", False, version=False),
                 ),
             )
         if not request.env.user._is_public():

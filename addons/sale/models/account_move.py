@@ -1,5 +1,6 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 from odoo import api, fields, models
+from odoo.exceptions import ValidationError
 from odoo.fields import Domain
 from odoo.tools import OrderedSet, groupby
 
@@ -16,7 +17,7 @@ class AccountMove(models.Model):
         readonly=False,
         ondelete="set null",
         tracking=True,
-        domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]",
+        ui_domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]",
     )
 
     # UTMs - enforcing the fact that we want to 'set null' when relation is unlinked
@@ -76,9 +77,6 @@ class AccountMove(models.Model):
         "invoice_line_ids.product_id.display_name",
     )
     def _compute_sale_warning_text(self):
-        if not self.env.user.has_group("sale.group_warning_sale"):
-            self.sale_warning_text = ""
-            return
         for move in self:
             if move.move_type != "out_invoice":
                 move.sale_warning_text = ""
@@ -298,17 +296,27 @@ class AccountMove(models.Model):
 
     @api.model
     def _analytic_line_domain_get_invoiced_lines(self, so_lines):
-        return Domain("so_line", "in", so_lines.ids) & (
-            Domain("reinvoice_move_id", "=", False)
-            | Domain(
-                "reinvoice_move_id",
-                "any",
-                (
-                    Domain("payment_state", "=", "reversed")
-                    | (
-                        Domain("state", "=", "cancel")
-                        & Domain("payment_state", "!=", "invoicing_legacy")
-                    )
-                ),
+        return (
+            Domain("so_line", "in", so_lines.ids)
+            & Domain("category", "!=", "invoice")  # don't link AALs created by posting an invoice
+            & (
+                Domain("reinvoice_move_id", "=", False)
+                | Domain(
+                    "reinvoice_move_id",
+                    "any",
+                    (
+                        Domain("payment_state", "=", "reversed")
+                        | (
+                            Domain("state", "=", "cancel")
+                            & Domain("payment_state", "!=", "invoicing_legacy")
+                        )
+                    ),
+                )
             )
         )
+
+    @api.constrains('currency_id')
+    def _constrains_currency_id(self):
+        for move in self:
+            if len(move.currency_id | move.line_ids.sale_line_ids.order_id.currency_id) != 1:
+                raise ValidationError(self.env._("Invoices should be in the same currency as linked sale orders."))

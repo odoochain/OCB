@@ -4,13 +4,16 @@
         <PopoverCard class="'o_avatar_card'" darkerInDarkTheme="true" hasFooter="this.hasFooter">
             <div class="d-flex align-items-start gap-2 bg-inherit">
                 <span t-if="this.displayAvatar" class="o_avatar pt-1 position-relative bg-inherit">
-                    <img t-att-src="this.avatarUrl" class="rounded"/>
+                    <img t-att-src="this.avatarUrl" class="rounded" alt=""/>
                     <span t-if="this.user?.imStatusUI or this.partner?.imStatusUI" name="icon" class="o_card_avatar_im_status position-absolute d-flex align-items-center justify-content-center bg-inherit">
                         <ImStatus user="this.user" persona="this.partner"/>
                     </span>
                 </span>
                 <div class="d-flex flex-column o_card_user_infos overflow-hidden">
                     <span t-if="this.name" class="o-mail-avatar-card-name fw-bold" t-out="this.name"/>
+                    <small t-if="this.user?.status_message" class="o-mail-AvatarCard-statusMessage text-muted text-break">
+                        <i class="oi oi-fw oi-filled me-1" data-icon="chat_bubble" role="img" title="Status message" aria-label="Status message"/><t t-out="this.user.status_message"/>
+                    </small>
                     <a t-if="this.email" t-att-href="'mailto:'+this.email" t-att-title="this.email" class="text-truncate">
                         <i class="oi oi-fw oi-filled me-1" data-icon="mail"/><t t-out="this.email"/>
                     </a>

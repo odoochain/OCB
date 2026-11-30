@@ -2,7 +2,7 @@ import { prepareUpdate } from "@html_editor/utils/dom_state";
 import { withSequence } from "@html_editor/utils/resource";
 import { callbacksForCursorUpdate } from "@html_editor/utils/selection";
 import { _t } from "@web/core/l10n/translation";
-import { Plugin } from "../plugin";
+import { Plugin, shared } from "../plugin";
 import { closestBlock, isBlock } from "../utils/blocks";
 import { cleanTextNode, fillEmpty, splitTextNode, unwrapContents } from "../utils/dom";
 import {
@@ -36,18 +36,8 @@ import {
 } from "../utils/dom_traversal";
 import { FORMATTABLE_TAGS, removeStyle } from "../utils/formatting";
 import { boundariesIn, leftPos, rightPos } from "../utils/position";
-import { isHtmlContentSupported } from "@html_editor/core/selection_plugin";
 
 const NOT_A_NUMBER = /[^\d]/g;
-
-/**
- * @typedef {Object} FormatShared
- * @property { FormatPlugin['canFormatContent'] } canFormatContent
- * @property { FormatPlugin['getOrCreateZws'] } getOrCreateZws
- * @property { FormatPlugin['mergeAdjacentInlines'] } mergeAdjacentInlines
- * @property { FormatPlugin['removeSelectionFormats'] } removeSelectionFormats
- * @property { FormatPlugin['requestFormat'] } requestFormat
- */
 
 /**
  * @typedef {Object} FormatSpec
@@ -74,7 +64,6 @@ const NOT_A_NUMBER = /[^\d]/g;
  * @typedef {((node: Node, formatName: string, options: { applyStyle: boolean, formatProps: object }) => Node | undefined)[]} formattable_node_providers
  * @typedef {((selection: EditorSelection) => boolean | undefined)[]} can_format_content_predicates
  * @typedef {((className: string, targetClassName?: string) => boolean | undefined)[]} is_format_class_predicates
- * @typedef {((node: Node) => boolean | undefined)[]} is_formattable_node_predicates
  * @typedef {((node: Node) => boolean | undefined)[]} can_remove_format_predicates
  * @typedef {((node: Node, blockNode: Node) => boolean | undefined)[]} is_node_in_same_block_segment_predicates
  *
@@ -88,16 +77,17 @@ const NOT_A_NUMBER = /[^\d]/g;
 
 export class FormatPlugin extends Plugin {
     static id = "format";
-    static dependencies = ["selection", "history", "input", "split", "delete"];
+    static dependencies = ["dom", "selection", "history", "input", "split", "delete", "properties"];
     // TODO ABD: refactor to handle Knowledge comments inside this plugin without sharing mergeAdjacentInlines.
-    static shared = [
+    static shared = shared([
         "areSimilarElements",
         "canFormatContent",
         "getOrCreateZws",
         "mergeAdjacentInlines",
         "removeSelectionFormats",
         "requestFormat",
-    ];
+        "getPendingIntents",
+    ]);
     /** @type {import("plugins").EditorResources} */
     resources = {
         user_commands: [
@@ -137,7 +127,7 @@ export class FormatPlugin extends Plugin {
                         : _t("Selection has no format"),
                 icon: "ink_eraser",
                 run: this.removeAllFormats.bind(this),
-                isAvailable: isHtmlContentSupported,
+                isAvailable: this.dependencies.dom.supportsHtmlContent,
             },
         ],
         shortcuts: [
@@ -257,11 +247,15 @@ export class FormatPlugin extends Plugin {
         /** Handlers */
         on_beforeinput_handlers: withSequence(20, this.onBeforeInput.bind(this)),
         on_selectionchange_handlers: this.clearPendingFormats.bind(this),
-        before_insert_handlers: this.beforeInsert.bind(this),
+        on_will_insert_handlers: this.onWillInsert.bind(this),
         on_deleted_handlers: this.convertEmptyFormatToPendingIntent.bind(this),
 
         /** Processors */
-        clean_for_save_processors: this.cleanForSave.bind(this),
+        clean_for_save_processors: [
+            this.cleanForSave.bind(this),
+            // Runs last, so the other processors can still read data-oe-zws-empty-inline.
+            withSequence(Infinity, this.removeEmptyInlineZWS.bind(this)),
+        ],
         normalize_processors: this.normalize.bind(this),
 
         /** Predicates */
@@ -275,6 +269,22 @@ export class FormatPlugin extends Plugin {
     setup() {
         this.activeFormats = {};
         this.formatSpecs = this.getResource("format_specs");
+        this.orphanedZws = new Set();
+        // Give the elements saved empty with data-oe-zws-empty-inline, and the
+        // empty inline fields, a ZWS so the cursor can go in. Done in setup so
+        // it happens before contenteditable is set and is not recorded in the
+        // history.
+        for (const element of selectElements(
+            this.editable,
+            "[data-oe-zws-empty-inline]:empty, [data-oe-field]"
+        )) {
+            if (element.hasAttribute("data-oe-zws-empty-inline")) {
+                // fillEmpty skips elements that already have the attribute.
+                element.append(this.document.createTextNode("\u200B"));
+            } else if (!isVisible(element) && !isBlock(element)) {
+                fillEmpty(element);
+            }
+        }
     }
 
     getFormatSpec(formatName) {
@@ -378,9 +388,9 @@ export class FormatPlugin extends Plugin {
     getFormattableNodes(targetedNodes = this.dependencies.selection.getTargetedNodes()) {
         const systemNodesSelector = this.getResource("system_node_selectors").join(", ");
         return targetedNodes.filter((node) => {
-            const predicatesResult = this.checkPredicates("is_formattable_node_predicates", node);
-            if (predicatesResult !== undefined) {
-                return predicatesResult;
+            const formattable = this.dependencies.properties.get(node, "formattable");
+            if (formattable !== undefined) {
+                return formattable;
             }
             if (systemNodesSelector && closestElement(node, systemNodesSelector)) {
                 return false;
@@ -484,7 +494,6 @@ export class FormatPlugin extends Plugin {
     }
 
     formatSelection(formatName, { applyStyle, formatProps, commit = true } = {}) {
-        this.dependencies.selection.selectAroundNonEditable();
         const selection = this.dependencies.split.splitSelection();
         if (typeof applyStyle === "undefined") {
             applyStyle = !this.isFormatActive(formatName);
@@ -513,7 +522,7 @@ export class FormatPlugin extends Plugin {
                     }
                     if (
                         target &&
-                        (this.checkPredicates("is_formattable_node_predicates", target) ?? true) &&
+                        this.dependencies.properties.get(target, "formattable", true) &&
                         // Format can only be applied to block if it can
                         // be neutralized.
                         (!isBlock(target) || formatSpec.addNeutralStyle)
@@ -606,16 +615,12 @@ export class FormatPlugin extends Plugin {
             isTextNode(unformattedNodes[0]) &&
             unformattedNodes[0].textContent === "\u200B"
         ) {
-            const [anchorNode, anchorOffset, focusNode, focusOffset] = [
-                ...leftPos(unformattedNodes[0]),
-                ...rightPos(unformattedNodes[0]),
-            ];
-            this.dependencies.selection.setSelection({
-                anchorNode,
-                anchorOffset,
-                focusNode,
-                focusOffset,
-            });
+            const zws = unformattedNodes[0];
+            this.dependencies.selection.setSelection(
+                { anchorNode: zws, anchorOffset: zws.length },
+                { normalize: false }
+            );
+            this.orphanedZws.add(zws);
         }
         if (commit) {
             this.dependencies.history.commit();
@@ -676,6 +681,18 @@ export class FormatPlugin extends Plugin {
     }
 
     normalize(root) {
+        for (const zws of this.orphanedZws) {
+            this.orphanedZws.delete(zws);
+            if (!zws.isConnected) {
+                continue;
+            }
+            const cursor = this.dependencies.selection.preserveSelection();
+            const restore = prepareUpdate(...leftPos(zws), ...rightPos(zws));
+            cleanTextNode(zws, "\u200B", cursor);
+            restore();
+            cursor.restore();
+        }
+
         for (const el of selectElements(root, "[data-oe-zws-empty-inline]")) {
             if (isVisible(el)) {
                 // The element has some meaningful text. Remove the ZWS in it.
@@ -716,6 +733,18 @@ export class FormatPlugin extends Plugin {
         return root;
     }
 
+    removeEmptyInlineZWS(root, { preserveSelection = false } = {}) {
+        // The ZWS is only needed while editing, so don't save it. Elements
+        // other than fields keep the attribute so the ZWS is put back on load.
+        for (const element of selectElements(root, "[data-oe-zws-empty-inline]")) {
+            if (element.hasAttribute("data-oe-field")) {
+                delete element.dataset.oeZwsEmptyInline;
+            }
+            this.cleanZWS(element, { preserveSelection });
+        }
+        return root;
+    }
+
     cleanElement(element, { preserveSelection }) {
         if (isVisible(element)) {
             // The element has some meaningful text. Remove the ZWS in it.
@@ -723,7 +752,12 @@ export class FormatPlugin extends Plugin {
             this.cleanZWS(element, { preserveSelection });
             return;
         }
-        if (this.dependencies.delete.isUnremovable(element)) {
+        // Removing the element would also remove the unremovable nodes inside it.
+        if (
+            [element, ...descendants(element)].some((node) =>
+                this.dependencies.delete.isUnremovable(node)
+            )
+        ) {
             return;
         }
         if (
@@ -827,7 +861,7 @@ export class FormatPlugin extends Plugin {
         this.activeFormats = {};
     }
 
-    beforeInsert() {
+    onWillInsert() {
         const selection = this.dependencies.selection.getEditableSelection();
         if (!selection.isCollapsed) {
             return;
@@ -838,7 +872,9 @@ export class FormatPlugin extends Plugin {
     onBeforeInput(ev) {
         if (
             ev.inputType.startsWith("format") &&
-            !isHtmlContentSupported(this.dependencies.selection.getEditableSelection())
+            !this.dependencies.dom.supportsHtmlContent(
+                this.dependencies.selection.getEditableSelection()
+            )
         ) {
             ev.preventDefault();
         }
@@ -876,7 +912,7 @@ export class FormatPlugin extends Plugin {
     shouldBeMergedWithPreviousSibling(node) {
         const isMergeable = (node) =>
             FORMATTABLE_TAGS.includes(node.nodeName) &&
-            (this.checkPredicates("is_node_splittable_predicates", node) ?? true);
+            !this.dependencies.split.isUnsplittable(node);
         const previousSibling = node.previousSibling;
         return (
             !isSelfClosingElement(node) &&
@@ -934,13 +970,21 @@ export class FormatPlugin extends Plugin {
     canFormatContent(selection) {
         const predicatesResult = this.checkPredicates("can_format_content_predicates", selection);
         if (predicatesResult !== undefined) {
-            return predicatesResult && isHtmlContentSupported(selection);
+            return predicatesResult && this.dependencies.dom.supportsHtmlContent(selection);
         }
         const { anchorNode, focusNode } = selection;
         if (anchorNode === focusNode && !isContentEditable(anchorNode)) {
             return false;
         }
-        return isHtmlContentSupported(selection);
+        return this.dependencies.dom.supportsHtmlContent(selection);
+    }
+
+    /**
+     * Returns the pending format intent for a collapsed selection.
+     * @returns {{ applyStyle: boolean, formatProps?: Object }}
+     */
+    getPendingIntents() {
+        return this.activeFormats;
     }
 }
 

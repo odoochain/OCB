@@ -9,6 +9,7 @@ import base64
 import binascii
 import concurrent.futures
 import contextlib
+import contextvars
 import difflib
 import importlib
 import inspect
@@ -69,6 +70,7 @@ from odoo.http.session import (
 )
 from odoo.http.session import Session as OdooHttpSession
 from odoo.orm.environments import CacheLayer
+from odoo.orm.model_classes import is_model_definition
 from odoo.modules.registry import Registry
 from odoo.sql_db import Cursor
 from odoo.tools import SQL, DotDict, config, file_open, float_compare, mute_logger, profiler
@@ -80,7 +82,8 @@ from odoo.tools.safe_eval import safe_whitelist
 from odoo.tools.xml_utils import _validate_xml
 
 import odoo.addons.base
-from . import case, test_cursor
+from . import case, result, test_cursor
+from .. import sql_db
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterable
@@ -114,6 +117,8 @@ DEFAULT_SUCCESS_SIGNAL = 'test successful'
 TEST_CURSOR_COOKIE_NAME = 'test_request_key'
 
 DISABLE_TIMEOUTS = str2bool(os.getenv('ODOO_TEST_DISABLE_TIMEOUT', '0'))
+
+_allowed_create_models = contextvars.ContextVar('allowed_create_models', default=frozenset())
 
 IGNORED_MSGS = re.compile(r"""
     failed\ to\ fetch  # base error
@@ -591,6 +596,7 @@ class BaseCase(case.TestCase):
 
     _registry_patched = False
     _registry_readonly_enabled = True
+    _monitored_create_models = (('res.company', 'stats'),)
     test_cursor_lock_timeout: int = 3600 if DISABLE_TIMEOUTS else 20
 
     @classmethod
@@ -672,6 +678,35 @@ class BaseCase(case.TestCase):
 
     def cursor(self):
         return self.registry.cursor()
+
+    @contextmanager
+    def collect_stats(self, name):
+        report = self.registry._assertion_report
+        if name is None or not report or not result.stats_logger.isEnabledFor(logging.DEBUG):
+            yield
+            return
+        time_start = real_time()
+        queries_start = sql_db.sql_counter
+        try:
+            yield
+        finally:
+            report.sub_stats[f'{result.test_key(self.id())}.{name}'] += result.Stat(
+                time=real_time() - time_start,
+                queries=sql_db.sql_counter - queries_start,
+            )
+
+    @classmethod
+    @contextmanager
+    def allow_model_create(cls, *model_names: str):
+        """Temporarily allow creates on models guarded as expensive in tests."""
+        unknown = set(model_names) - {model for model, action in cls._monitored_create_models if action == 'raise'}
+        if unknown:
+            raise ValueError(f"Models are not guarded against create: {', '.join(sorted(unknown))}")
+        token = _allowed_create_models.set(_allowed_create_models.get() | frozenset(model_names))
+        try:
+            yield
+        finally:
+            _allowed_create_models.reset(token)
 
     @property
     def uid(self):
@@ -1196,6 +1231,31 @@ class CrossModule(case.TestCase):
         result['module'] = None
         return result
 
+    def setUp(self):
+        super().setUp()
+        self._module_stats = defaultdict(result.Stat)
+
+    def get_stats_entries(self, stat):
+        # Split this test's stats across the modules
+        if not hasattr(self, '_module_stats') or not self._module_stats:
+            return super().get_stats_entries(stat)
+        module_stats = self._module_stats
+        accounted = sum(module_stats.values(), result.Stat())
+        entries = {
+            self._get_module_stats_id(module): module_stat
+            for module, module_stat in module_stats.items()
+        }
+        remainder = result.Stat(
+            time=max(0.0, stat.time - accounted.time),
+            queries=max(0, stat.queries - accounted.queries),
+        )
+        entries[self.id()] = entries.get(self.id(), result.Stat()) + remainder
+        return entries
+
+    def _get_module_stats_id(self, module):
+        _, _, suffix = self.id().partition('.tests.')
+        return f'odoo.addons.{module}.tests.{suffix}'
+
 
 class Like:
     """
@@ -1395,6 +1455,50 @@ class TransactionCase(BaseCase):
         cls.env = api.Environment(cls.cr, api.SUPERUSER_ID, {})
         cls.env.transaction._wrote__ = True  # isolate tests: avoid propagating cache on rollback
 
+        def guard_create(original_create, model_name, action):
+            if action == 'raise':
+                @wraps(original_create)
+                def guarded_create(self, vals_list):
+                    if self._name != model_name:
+                        return original_create(self, vals_list)
+                    if model_name not in _allowed_create_models.get():
+                        raise AssertionError(
+                            f"Creating {model_name} records is disabled during tests because it is expensive. "
+                            "Reuse test data, or use allow_model_create() around the smallest necessary block."
+                        )
+                    records = original_create(self, vals_list)
+                    return records
+            elif action == 'stats':
+                @wraps(original_create)
+                def guarded_create(self, vals_list):
+                    if self._name != model_name:
+                        return original_create(self, vals_list)
+                    start = real_time()
+                    records = original_create(self, vals_list)
+                    caller = inspect.stack()[1]
+                    formated_caller = f"{caller.filename}:{caller.lineno} in {caller.function}"
+                    create_time = real_time() - start
+                    if cls.registry._assertion_report:
+                        cls.registry._assertion_report.call_stats[f'{model_name}.create'].add_call(create_time)
+                    _logger.info('Create of %s took %s in %s', model_name, create_time, formated_caller)
+                    return records
+            return guarded_create
+
+        for model_name, action in cls._monitored_create_models:
+            if model_name not in cls.registry:
+                raise ValueError(f"Unknown model guarded against create: {model_name}")
+            model_class = cls.registry[model_name]
+            # walk up the MRO to find the class that actually owns `create`
+            create_owner = next(
+                base for base in model_class.__mro__
+                if is_model_definition(base) and 'create' in base.__dict__
+            )
+            cls.startClassPatcher(patch.object(
+                create_owner,
+                'create',
+                guard_create(create_owner.create, model_name, action),
+            ))
+
         # speedup CryptContext. Many password-type logins are done during tests, avoid spending time hashing password with many rounds
         def _crypt_context(self):  # noqa: ARG001
             cryptCtx = CryptContext(
@@ -1474,6 +1578,21 @@ class TransactionCase(BaseCase):
             transaction.ormcaches__[name] = CacheLayer(layer)
 
     @classmethod
+    def add_class_company(cls, xmlid, values=None):
+        company = cls.env.ref(xmlid).sudo()
+        if values:
+            company.write(values)
+        cls.env.user.company_ids += company | company.child_ids
+        return company
+
+    def add_company(self, xmlid, values=None):
+        company = self.env.ref(xmlid).sudo()
+        if values:
+            company.write(values)
+        self.env.user.company_ids += company | company.child_ids
+        return company
+
+    @classmethod
     @contextmanager
     def mock_datetime_and_now(cls, mock_dt):
         """ Used when synchronization date (using env.cr.now()) is important
@@ -1520,12 +1639,12 @@ class TransactionCase(BaseCase):
 
             report_model = self.env.registry['ir.actions.report']
             try:
-                old_run_wkhtmltopdf = report_model._run_wkhtmltopdf
+                old_run_wkhtmltopdf = report_model._run_wkhtmltopdf__
             except AttributeError:
                 pass
             else:
                 stack.enter_context(
-                    patch.object(report_model, '_run_wkhtmltopdf', _patched_run_wkhtmltopdf),
+                    patch.object(report_model, '_run_wkhtmltopdf__', _patched_run_wkhtmltopdf),
                 )
             yield
 
@@ -1638,6 +1757,7 @@ class ChromeBrowser:
         self._request_id = itertools.count()
         self._result = Future()
         self.error_checker = None
+        self.console_hook = None
         self.had_failure = False
         # maps request_id to Futures
         self._responses = {}
@@ -1690,7 +1810,10 @@ class ChromeBrowser:
             self._result.cancel()
 
             self._logger.info("Closing chrome headless with pid %s", self.chrome.pid)
-            self._websocket_request('Browser.close')
+            try:
+                self._websocket_request("Browser.close")
+            except CancelledError:
+                self._logger.info("Chrome closed the devtools connection without answering")
         except ChromeBrowserException as e:
             _logger.runbot("WS error during browser shutdown: %s", e)
             self.chrome_log_level = logging.RUNBOT
@@ -1845,22 +1968,23 @@ class ChromeBrowser:
         try:
             yield proc, devtools_port
         finally:
-            self._logger.info("Terminating chrome headless with pid %s", proc.pid)
-            main = psutil.Process(proc.pid)
-            procs = [main] + main.children(recursive=True)
-            proc.terminate()
-            _, alive = psutil.wait_procs(procs, 5)
-            if alive:  # can't early exit, it suppresses the finally'd exception if any
-                self._logger.warning(
-                    "Killing chrome descendants-or-self of %s: %d remaining%s",
-                    proc.pid,
-                    len(alive),
-                    "".join(f"\n- {p.name()} ({p.status()})" for p in alive),
-                )
-                for p in alive:
-                    p.kill()
-                psutil.wait_procs(alive, 1)
-                self.chrome_log_level = logging.RUNBOT
+            if proc.poll() is None:
+                self._logger.info("Terminating chrome headless with pid %s", proc.pid)
+                main = psutil.Process(proc.pid)
+                procs = [main] + main.children(recursive=True)
+                proc.terminate()
+                _, alive = psutil.wait_procs(procs, 5)
+                if alive:  # can't early exit, it suppresses the finally'd exception if any
+                    self._logger.warning(
+                        "Killing chrome descendants-or-self of %s: %d remaining%s",
+                        proc.pid,
+                        len(alive),
+                        "".join(f"\n- {p.name()} ({p.status()})" for p in alive),
+                    )
+                    for p in alive:
+                        p.kill()
+                    psutil.wait_procs(alive, 1)
+                    self.chrome_log_level = logging.RUNBOT
 
     def read_log(self) -> bytes:
         try:
@@ -1954,6 +2078,18 @@ class ChromeBrowser:
 
     def _receive(self, dbname):
         threading.current_thread().dbname = dbname
+        try:
+            self._receive_events()
+        finally:
+            while True:
+                try:
+                    _, f = self._responses.popitem()
+                except KeyError:
+                    break
+                else:
+                    f.cancel()
+
+    def _receive_events(self):
         # So CDT uses a streamed JSON-RPC structure, meaning a request is
         # {id, method, params} and eventually a {id, result | error} should
         # arrive the other way, however for events it uses "notifications"
@@ -1966,21 +2102,18 @@ class ChromeBrowser:
                 self._logger.debug('\n<- %s', msg)
             except websocket.WebSocketTimeoutException:
                 continue
-            except websocket.WebSocketConnectionClosedException as e:
+            except (websocket.WebSocketConnectionClosedException, ConnectionResetError):
                 if not self._result.done():
                     del self.ws
-                    self._result.set_exception(e)
-                    while True:
-                        try:
-                            _, f = self._responses.popitem()
-                        except KeyError:
-                            break
-                        else:
-                            f.cancel()
+                    try:
+                        status = "exit status %s" % self.chrome.wait(5)
+                    except subprocess.TimeoutExpired:
+                        status = "still running"
+                    self._result.set_exception(
+                        ChromeBrowserException("Lost connection to browser: %s" % status),
+                    )
                 return
             except Exception as e:
-                if isinstance(e, ConnectionResetError) and self._result.done():
-                    return
                 # if the socket is still connected something bad happened,
                 # otherwise the client was just shut down
                 if self.ws.connected:
@@ -2081,6 +2214,8 @@ class ChromeBrowser:
         _logger = self._logger.getChild('browser')
         if self._result.done() and IGNORED_MSGS(message):
             log_type = 'dir'
+        if self.console_hook:
+            self.console_hook(message)
         _logger.log(
             self._TO_LEVEL.get(log_type, logging.INFO),
             "%s%s",
@@ -2249,16 +2384,23 @@ which leads to stray network requests and inconsistencies."""
         self._logger.info('Ready code last try result: %s', result)
         return False
 
-    def _wait_code_ok(self, code, timeout, error_checker=None):
+    def _wait_code_ok(self, code, timeout, error_checker=None, console_hook=None):
         if timeout:
             timeout *= self.throttling_factor
         self.error_checker = error_checker
+        self.console_hook = console_hook
         self._logger.info('Evaluate test code "%s"', code)
         start = time.time()
-        res = self._websocket_request('Runtime.evaluate', params={
-            'expression': code,
-            'awaitPromise': True,
-        }, timeout=timeout)['result']
+        try:
+            res = self._websocket_request('Runtime.evaluate', params={
+                'expression': code,
+                'awaitPromise': True,
+            }, timeout=timeout)['result']
+        except CancelledError:
+            exc = self._result.done() and self._result.exception()
+            if exc:
+                raise exc from None
+            raise
         if res.get('subtype') == 'error':
             raise ChromeBrowserException("Running code returned an error: %s" % res)
 
@@ -2284,7 +2426,7 @@ which leads to stray network requests and inconsistencies."""
 
         if isinstance(err, concurrent.futures.TimeoutError):
             raise ChromeBrowserException('Script timeout exceeded') from err
-        raise ChromeBrowserException("Unknown error") from err
+        raise ChromeBrowserException("Unknown error: %r" % err) from err
 
     def navigate_to(self, url, wait_stop=False):
         self._logger.info('Navigating to: "%s"', url)
@@ -2654,12 +2796,12 @@ class HttpCase(TransactionCase):
 
         report_model = self.env.registry['ir.actions.report']
         try:
-            old_run_wkhtmltopdf = report_model._run_wkhtmltopdf
+            old_run_wkhtmltopdf = report_model._run_wkhtmltopdf__
         except AttributeError:
             pass
         else:
             self.startPatcher(
-                patch.object(report_model, '_run_wkhtmltopdf', _patched_run_wkhtmltopdf),
+                patch.object(report_model, '_run_wkhtmltopdf__', _patched_run_wkhtmltopdf),
             )
 
     @contextmanager
@@ -2758,6 +2900,8 @@ class HttpCase(TransactionCase):
 
         while real_time() < end_time:
             time.sleep(0.1)
+            if not get_http_request_threads():
+                break
 
         request_threads = get_http_request_threads()
         for thread in request_threads:
@@ -2767,6 +2911,8 @@ class HttpCase(TransactionCase):
         if request_threads:
             self._logger.info('remaining requests')
             odoo.tools.misc.dumpstacks()
+        else:
+            self._logger.info('All HTTP requests finished')
 
     def logout(self, keep_db=True):
         logout(self.session, keep_db=keep_db)
@@ -2874,7 +3020,7 @@ class HttpCase(TransactionCase):
                 ],
             }
 
-    def browser_js(self, url_path, code, ready='', login=None, timeout=60, cookies=None, error_checker=None, watch=False, success_signal=DEFAULT_SUCCESS_SIGNAL, debug=False, cpu_throttling=None, **kw):
+    def browser_js(self, url_path, code, ready='', login=None, timeout=60, cookies=None, error_checker=None, watch=False, success_signal=DEFAULT_SUCCESS_SIGNAL, debug=False, cpu_throttling=None, console_hook=None, stat_name='browser_js', **kw):
         """ Test JavaScript code running in the browser.
 
         To signal success test do: `console.log()` with the expected `success_signal`. Default is "test successful"
@@ -2895,6 +3041,9 @@ class HttpCase(TransactionCase):
         :param bool debug: automatically open a fullscreen Chrome window with opened devtools and a debugger breakpoint set at the start of the tour.
             The tour is ran with the `debug=assets` query parameter. When an error is thrown, the debugger stops on the exception.
         :param int cpu_throttling: CPU throttling rate as a slowdown factor (1 is no throttle, 2 is 2x slowdown, etc)
+        :param console_hook: function called with every console message received from the browser
+            (regardless of its level), e.g. to collect stats out of the test's own logging
+        :param string stat_name: `collect_stats` leaf name for this call
         """
         if not self.env.registry.loaded:
             self._logger.warning('HttpCase test should be in post_install only')
@@ -2912,7 +3061,7 @@ class HttpCase(TransactionCase):
             self._logger.warning('watch mode is only suitable for local testing')
 
         browser = ChromeBrowser(self, headless=not watch, success_signal=success_signal, debug=debug)
-        with self.allow_requests(browser=browser), contextlib.ExitStack() as atexit:
+        with self.collect_stats(stat_name), self.allow_requests(browser=browser), contextlib.ExitStack() as atexit:
             # Flush and clear the current transaction.  This is useful in case
             # we make requests to the server, as these requests are made with
             # test cursors, which uses different caches than this transaction.
@@ -2972,7 +3121,7 @@ class HttpCase(TransactionCase):
 
             error = None
             try:
-                browser._wait_code_ok(code, timeout, error_checker=error_checker)
+                browser._wait_code_ok(code, timeout, error_checker=error_checker, console_hook=console_hook)
             except ChromeBrowserException as chrome_browser_exception:
                 error = chrome_browser_exception
             if error:  # dont keep initial traceback, keep that outside of except
@@ -3001,7 +3150,10 @@ class HttpCase(TransactionCase):
         with patch.object(Users, 'tour_enabled', False),\
                 patch.object(Users, '_post_model_setup__', _post_model_setup__),\
                 patch.object(Users, '_compute_tour_enabled', lambda _: None):
-            self.browser_js(url_path=url_path, code=code, ready=ready, timeout=timeout, success_signal="tour succeeded", **kwargs)
+            self.browser_js(
+                url_path=url_path, code=code, ready=ready, timeout=timeout, success_signal="tour succeeded",
+                stat_name=f'start_tour.{tour_name}', **kwargs,
+            )
 
     def profile(self, **kwargs):
         """

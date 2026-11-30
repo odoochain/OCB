@@ -17,8 +17,8 @@ class TestStructure(TransactionCase):
 
     @mute_logger('odoo.addons.account.models.partner')
     def test_missing_company_country(self):
-        company = self.env['res.company'].create({
-            'name': 'Test Company',
+        company = self.add_company('base.test_company_template', {
+            'name': 'Test Company No Country',
             'country_id': False,
             'vat_check_vies': True,
         })
@@ -74,3 +74,9 @@ class TestStructure(TransactionCase):
             self.assertEqual(partner.vies_valid, True)
             self.assertEqual(partner.parent_id.name, 'My Company')
             self.assertEqual(partner.parent_id.vies_valid, True)
+
+    def test_vies_valid_propagates_to_children(self):
+        company = self.env['res.partner'].create({'name': 'Company', 'vat': 'BE0477472701'})
+        contact = self.env['res.partner'].create({'name': 'Contact', 'parent_id': company.id})
+        company.vies_valid = True
+        self.assertTrue(contact.vies_valid)

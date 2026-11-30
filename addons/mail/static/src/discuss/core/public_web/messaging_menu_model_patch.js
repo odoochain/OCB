@@ -61,7 +61,6 @@ const messagingMenuPatch = {
                             : [],
                 };
             },
-            eager: true,
         });
         this.channelTab = fields.One("MessagingMenuTab", {
             compute() {
@@ -94,7 +93,7 @@ const messagingMenuPatch = {
                         },
                     ],
                     actions:
-                        this.store.self_user?.share === false
+                        this.store.env.services.action && this.store.self_user?.share === false
                             ? [
                                   {
                                       id: "new_channel",
@@ -110,7 +109,6 @@ const messagingMenuPatch = {
                             : [],
                 };
             },
-            eager: true,
         });
         this.meetingTab = fields.One("MessagingMenuTab", {
             compute() {
@@ -177,7 +175,6 @@ const messagingMenuPatch = {
                             : [],
                 };
             },
-            eager: true,
         });
     },
     /** @override */
@@ -199,9 +196,7 @@ const messagingMenuPatch = {
     },
     /** @override */
     notificationMatchesExtra(message) {
-        return (
-            super.notificationMatchesExtra(message) && message.thread?.model !== "discuss.channel"
-        );
+        return super.notificationMatchesExtra(message) && !message.thread?.channel;
     },
 };
 patch(MessagingMenu.prototype, messagingMenuPatch);

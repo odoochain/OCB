@@ -198,7 +198,10 @@ async function load_attachments(request) {
     return {
         count: attachmentIds.length,
         store_data: new Store()
-            .add(IrAttachment.browse(attachmentIds), "_store_attachment_fields")
+            .add(IrAttachment.browse(attachmentIds), (r) => {
+                r.from_method("_store_attachment_fields");
+                r.from_method("_store_thread_message_fields");
+            })
             .as_dict(),
     };
 }
@@ -806,11 +809,52 @@ async function read_subscription_data(request) {
     const subtypes = MailMessageSubtype.search(subtypeDomain);
     return {
         store_data: new Store()
-            .add(MailMessageSubtype.browse(subtypes), ["name"])
+            .add(MailMessageSubtype.browse(subtypes), ["name", "parent_id"])
             .add(MailFollowers.browse(follower_id), ["subtype_ids"])
+            .add(
+                this.env[follower.res_model].browse(follower.res_id),
+                (r) => {
+                    r.attr(
+                        "modelName",
+                        () => this.env[follower.res_model]._description ?? follower.res_model
+                    );
+                    r.attr("display_name");
+                },
+                { as_thread: true }
+            )
             .as_dict(),
         subtype_ids: subtypes, // Not sorted for simplicity.
     };
+}
+
+registerRoute("/mail/rtc/session/notify_call_members", session_call_notify);
+/** @type {RouteCallback} */
+async function session_call_notify(request) {
+    /** @type {import("mock_models").DiscussChannelRtcSession} */
+    const DiscussChannelRtcSession = this.env["discuss.channel.rtc.session"];
+    /** @type {import("mock_models").ResPartner} */
+    const ResPartner = this.env["res.partner"];
+
+    const { peer_notifications } = await parseRequestParams(request);
+    const [partner, guest] = ResPartner._get_current_persona();
+    const notificationsBySessionId = new Map();
+    for (const [senderSessionId, targetSessionIds, content] of peer_notifications) {
+        const [session] = DiscussChannelRtcSession.browse(senderSessionId);
+        if (
+            !session ||
+            (session.guest_id && session.guest_id !== guest?.id) ||
+            (session.partner_id && session.partner_id !== partner?.id)
+        ) {
+            continue;
+        }
+        if (!notificationsBySessionId.has(session.id)) {
+            notificationsBySessionId.set(session.id, []);
+        }
+        notificationsBySessionId.get(session.id).push([targetSessionIds, content]);
+    }
+    for (const [sessionId, notifications] of notificationsBySessionId) {
+        DiscussChannelRtcSession._notify_peers(sessionId, notifications);
+    }
 }
 
 registerRoute("/mail/rtc/session/update_and_broadcast", session_update_and_broadcast);
@@ -823,10 +867,13 @@ async function session_update_and_broadcast(request) {
 
     const { session_id, values } = await parseRequestParams(request);
     const [session] = DiscussChannelRtcSession.search_read([["id", "=", session_id]]);
+    if (!session) {
+        return;
+    }
     const [currentChannelMember] = DiscussChannelMember.search_read([
         ["id", "=", session.channel_member_id[0]],
     ]);
-    if (session && currentChannelMember.partner_id[0] === serverState.partnerId) {
+    if (currentChannelMember.partner_id[0] === serverState.partnerId) {
         DiscussChannelRtcSession._update_and_broadcast(session.id, values);
     }
 }
@@ -934,6 +981,26 @@ async function mail_thread_subscribe(request) {
         .as_dict();
 }
 
+registerRoute("/mail/set_status_message", mail_set_status_message);
+/** @type {RouteCallback} */
+async function mail_set_status_message(request) {
+    /** @type {import("mock_models").BusBus} */
+    const BusBus = this.env["bus.bus"];
+    /** @type {import("mock_models").ResUsers} */
+    const ResUsers = this.env["res.users"];
+    const { text } = await parseRequestParams(request);
+    if (typeof text !== "string") {
+        throw new Error("Unexpected status message");
+    }
+    ResUsers.write([this.env.uid], { status_message: text.trim().slice(0, 100) || false });
+    const users = ResUsers.browse(this.env.uid);
+    BusBus._sendone(
+        [users[0], "presence"],
+        "mail.record/insert",
+        new Store().add(users, ["status_message"]).as_dict()
+    );
+}
+
 function processRequest(fetchParams) {
     /** @type {import("mock_models").DiscussChannel} */
     const DiscussChannel = this.env["discuss.channel"];
@@ -1015,15 +1082,10 @@ function processRequest(fetchParams) {
     return store;
 }
 
-export function _resolve_messages(
-    store,
-    fetch_params,
-    { add_to_store = true, filter = () => true } = {}
-) {
+export function _resolve_messages(store, fetch_params, { add_to_store = true } = {}) {
     /** @type {import("mock_models").MailMessage} */
     const MailMessage = this.env["mail.message"];
     const res = MailMessage._message_fetch(makeKwArgs(fetch_params));
-    res.messages = res.messages.filter(filter.bind(this));
     const messageIds = res.messages.map((message) => message.id);
     if (add_to_store) {
         for (const messageId of messageIds) {

@@ -18,14 +18,14 @@ from odoo.tools.sql import pattern_to_translated_trigram_pattern, value_to_trans
 from odoo.tools.translate import StoredTranslations, ParsedTranslation, html_translate, mark_as_copy
 
 from .fields import Field, _logger
-from .utils import COLLECTION_TYPES, SQL_OPERATORS, expand_ids
+from .utils import COLLECTION_TYPES, SQL_OPERATORS, RegistrySetupError, expand_ids, setup_warning
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Collection
     from .query import TableSQL
 
 
-class BaseString(Field[str | typing.Literal[False]]):
+class BaseString(Field[str | typing.Literal[False], dict[str, str] | str | StoredTranslations]):
     """ Abstract class for string fields. """
     translate: bool | Callable[[Callable[[str], str | None], str], str] = False  # whether the field is translated
     is_text = True
@@ -47,16 +47,16 @@ class BaseString(Field[str | typing.Literal[False]]):
     def _description_translate(self, env):
         return bool(self.translate)
 
-    def setup_related(self, model):
-        super().setup_related(model)
-        if self.store and self.translate:
-            _logger.warning("Translated stored related field (%s) will not be computed correctly in all languages", self)
+    def _setup(self, model):
+        super()._setup(model)
+        if self.related and self.store and self.translate:
+            setup_warning(self, "translated stored related field will not be computed correctly in all languages")
 
     def get_depends(self, model):
         if self.translate and self.store:
             dep, dep_ctx = super().get_depends(model)
             if dep_ctx:
-                _logger.warning("Translated stored fields (%s) cannot depend on context", self)
+                setup_warning(self, "translated stored fields cannot depend on context")
             return dep, ()
         return super().get_depends(model)
 
@@ -67,12 +67,12 @@ class BaseString(Field[str | typing.Literal[False]]):
         else:
             sql.convert_column(model.env.cr, model._table, self.name, self.stored_sql_column_type)
 
-    def convert_to_column(self, value, record, values=None, validate=True):
+    def convert_to_column(self, value, record, values=None, validate=True) -> dict[str, str] | str | StoredTranslations | None:
         # domain condition `(name, '=', {'en_US': 'English, 'fr_FR': 'French'})` is not supported
         assert not (self.translate and isinstance(value, dict))
         return self.convert_to_cache(value, record, validate)
 
-    def convert_to_column_insert(self, value, record, values=None, validate=True):
+    def convert_to_column_insert(self, value, record, values=None, validate=True) -> PsycopgJson | None:
         if value is False or value is None or not self.translate:
             return super().convert_to_column_insert(value, record, values, validate)
         cache_value = self.convert_to_cache(value, record, validate)
@@ -88,7 +88,7 @@ class BaseString(Field[str | typing.Literal[False]]):
         StoredTranslations(cache_value).validate(record.env, self)
         return PsycopgJson(cache_value)
 
-    def get_column_update(self, record):
+    def get_column_update(self, record) -> PsycopgJson | None:
         if not self.translate:
             return super().get_column_update(record)
 
@@ -314,8 +314,9 @@ class BaseString(Field[str | typing.Literal[False]]):
             target = record
             for name in path:
                 target = target[name][:1]
-            if target and bool(target.id) == bool(record.id):
+            if not target or bool(target.id) == bool(record.id):
                 target[field.name] = record_value[record]
+                self.write(record, target[field.name])
 
     def write(self, records, value):
         if not self.translate or value is False or value is None:
@@ -523,8 +524,8 @@ class Char(BaseString):
 
     def _setup_attrs__(self, model_class, name):
         super()._setup_attrs__(model_class, name)
-        assert self.size is None or isinstance(self.size, int), \
-            "Char field %s with non-integer size %r" % (self, self.size)
+        if self.size is not None and not isinstance(self.size, int):
+            raise RegistrySetupError(f"{self}: non-integer size {self.size!r}")
 
     def _get_attrs(self, model_class, name):
         attrs = super()._get_attrs(model_class, name)
@@ -631,7 +632,7 @@ class Html(BaseString):
                 'sanitize_tags': False,
                 'sanitize_attributes': False,
                 'sanitize_conditional_comments': False,
-                'sanitize_output_method': 'xml',
+                'sanitize_output_method': 'html',
             }.items() if key not in attrs})
         # Translated sanitized html fields must use html_translate or a callable.
         # `elif` intended, because HTML fields with translate=True and sanitize=False
@@ -733,7 +734,7 @@ class Html(BaseString):
             return value
         return html_sanitize(value, **self.sanitize_vals)
 
-    def convert_to_record(self, value, record):
+    def convert_to_record(self, value: dict | str | StoredTranslations | None, record) -> Markup | typing.Literal[False]:
         value = super().convert_to_record(value, record)
         return False if value is False else Markup(value)
 

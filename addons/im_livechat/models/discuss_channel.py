@@ -1,6 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 import json
+from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from markupsafe import Markup
@@ -228,6 +229,9 @@ class DiscussChannel(models.Model):
     _livechat_end_dt_idx = models.Index("(livechat_end_dt) WHERE livechat_end_dt IS NULL")
     _livechat_failure_idx = models.Index(
         "(livechat_failure) WHERE livechat_failure IN ('no_answer', 'no_agent')",
+    )
+    _livechat_status_need_help_idx = models.Index(
+        "(livechat_status) WHERE livechat_status = 'need_help'",
     )
     _livechat_is_escalated_idx = models.Index(
         "(livechat_is_escalated) WHERE livechat_is_escalated IS TRUE",
@@ -548,7 +552,7 @@ class DiscussChannel(models.Model):
                 "steps": [current_step],
                 "currentStep": current_step,
             }
-        res.attr("chatbot", chatbot_data, predicate=is_livechat_channel)
+        res.attr("chatbot", chatbot_data, predicate=is_livechat_channel, version=False)
         res.one(
             "chatbot_current_step_id",
             lambda res: (
@@ -557,21 +561,25 @@ class DiscussChannel(models.Model):
             ),
             value=lambda c: c.chatbot_current_step_id.sudo().with_context(lang=lang),
             predicate=is_livechat_channel,
+            version=lambda c: c.write_date,
         )
 
     @api.autovacuum
     def _gc_empty_livechat_sessions(self):
         hours = 1  # never remove empty session created within the last hour
-        self.env.cr.execute("""
+        self.env.cr.execute(SQL("""
             SELECT id as id
             FROM discuss_channel C
             WHERE NOT EXISTS (
                 SELECT 1
                 FROM mail_message M
-                WHERE M.res_id = C.id AND m.model = 'discuss.channel'
+                WHERE %s
             ) AND C.channel_type = 'livechat' AND livechat_channel_id IS NOT NULL AND
                 COALESCE(write_date, create_date, (now() at time zone 'UTC'))::timestamp
-                < ((now() at time zone 'UTC') - interval %s)""", ("%s hours" % hours,))
+                < ((now() at time zone 'UTC') - interval %s)""",
+            self._get_message_sql(SQL("M"), SQL("C.id")),
+            "%s hours" % hours,
+        ))
         empty_channel_ids = [item['id'] for item in self.env.cr.dictfetchall()]
         self.browse(empty_channel_ids).unlink()
 
@@ -581,7 +589,7 @@ class DiscussChannel(models.Model):
         stale_sessions = self.search([
             ("channel_type", "=", "livechat"),
             ("livechat_end_dt", "=", False),
-            ("last_interest_dt", "<=", "-1d"),
+            ("last_interest_dt", "<=", fields.Datetime.now() - timedelta(days=1)),
             ("livechat_agent_partner_ids", "=", False),
         ])
         stale_sessions.livechat_end_dt = fields.Datetime.now()
@@ -931,13 +939,22 @@ class DiscussChannel(models.Model):
                     },
                 )
 
-            self.env["chatbot.message"].sudo().create(
-                {
-                    "mail_message_id": message.id,
-                    "discuss_channel_id": self.id,
-                    "script_step_id": self.chatbot_current_step_id.id,
-                },
-            )
+            chatbot_message_vals = {
+                "mail_message_id": message.id,
+                "discuss_channel_id": self.id,
+                "script_step_id": self.chatbot_current_step_id.id,
+            }
+            # Free inputs need no validation: save each customer message as an answer
+            if (
+                self.chatbot_current_step_id.step_type in ("free_input_single", "free_input_multi")
+                and message.message_type == "comment"
+                and (
+                    message.author_id in self.livechat_customer_partner_ids
+                    or message.author_guest_id in self.livechat_customer_guest_ids
+                )
+            ):
+                chatbot_message_vals["user_raw_answer"] = message.body
+            self.env["chatbot.message"].sudo().create(chatbot_message_vals)
 
         author_history = self.env["im_livechat.channel.member.history"]
         # sudo - discuss.channel: accessing history to update its state is acceptable
@@ -987,6 +1004,9 @@ class DiscussChannel(models.Model):
 
     def _types_allowing_unfollow(self):
         return super()._types_allowing_unfollow() + ["livechat"]
+
+    def _role_allowed_channel_types(self):
+        return super()._role_allowed_channel_types() + ["livechat"]
 
     def livechat_join_channel_needing_help(self):
         """Join a live chat for which help was requested.

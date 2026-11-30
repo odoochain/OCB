@@ -134,7 +134,7 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: odoo
+          POSTGRES_USER: postgres
           POSTGRES_PASSWORD: odoo
           POSTGRES_DB: postgres
         ports:
@@ -162,12 +162,21 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpq-dev libldap2-dev libsasl2-dev
+          sudo apt-get install -y libpq-dev libldap2-dev libsasl2-dev postgresql-client
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+
+      # `odoo/cli/server.py` exits when the connected role has rolsuper
+      # (upstream 89609aa5cfe3, 2026-11-12). PostgreSQL 16 refuses to drop
+      # SUPERUSER from the bootstrap superuser ("The bootstrap user must have
+      # the SUPERUSER attribute"), so the service container boots with the
+      # default superuser and this step creates the role Odoo connects with.
+      # CREATEDB is needed: `odoo-bin -d gates_base` creates the database.
+      - name: Create a non-superuser role for Odoo
+        run: psql -U postgres -v ON_ERROR_STOP=1 -d postgres -c "CREATE ROLE odoo LOGIN CREATEDB PASSWORD 'odoo'"
 
       - name: Install base
         run: python odoo-bin -d gates_base -i base --stop-after-init --without-demo=all
@@ -186,7 +195,7 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: odoo
+          POSTGRES_USER: postgres
           POSTGRES_PASSWORD: odoo
           POSTGRES_DB: postgres
         ports:
@@ -213,12 +222,16 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpq-dev libldap2-dev libsasl2-dev
+          sudo apt-get install -y libpq-dev libldap2-dev libsasl2-dev postgresql-client
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+
+      # Same role setup as job C. Keep the two in step.
+      - name: Create a non-superuser role for Odoo
+        run: psql -U postgres -v ON_ERROR_STOP=1 -d postgres -c "CREATE ROLE odoo LOGIN CREATEDB PASSWORD 'odoo'"
 
       - name: Derive modules touched by this change
         id: mods

@@ -21,13 +21,6 @@ export default class DeviceIdentifierSequence {
         return data.unsynced_number_stack || [];
     }
 
-    get nextNumber() {
-        const data = this.data;
-        return data.unsynced_number_stack.length
-            ? data.unsynced_number_stack.sort((a, b) => a - b)[0]
-            : data.next_number;
-    }
-
     async initialize() {
         const localStorageKey = DeviceIdentifierSequence.uniqueDeviceIdentifierKey;
         const deviceIdentifier = localStorage.getItem(localStorageKey);
@@ -138,5 +131,18 @@ export default class DeviceIdentifierSequence {
 
     extractNumberFromReference(reference) {
         return parseInt(reference.split("-")[2]);
+    }
+}
+
+/**
+ * Clears local storage while preserving the device receipt counters, one per PoS
+ * config, so the customer display can reconnect to the POS after reload and the
+ * receipt numbers do not restart at 1.
+ */
+export function clearLocalStorage() {
+    for (const key of Object.keys(localStorage)) {
+        if (!key.endsWith("-unique_device_identifier")) {
+            localStorage.removeItem(key);
+        }
     }
 }

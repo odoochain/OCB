@@ -35,7 +35,7 @@ import {
 
 import { location } from "@web/core/browser/browser";
 import { router } from "@web/core/browser/router";
-import { rpc } from "@web/core/network/rpc";
+import { rpc, rpcBus } from "@web/core/network/rpc";
 import { RPCCache } from "@web/core/network/rpc_cache";
 import { pick } from "@web/core/utils/objects";
 import { redirect } from "@web/core/utils/urls";
@@ -1732,6 +1732,37 @@ test("clicking a button with dirty settings -- discard", async () => {
     await click(".o_field_boolean[name='foo'] input[type='checkbox']");
 });
 
+test("saving settings clears the caches, discarding them does not", async () => {
+    const clearCacheListener = () => expect.step("CLEAR-CACHES");
+    rpcBus.addEventListener("CLEAR-CACHES", clearCacheListener);
+    after(() => rpcBus.removeEventListener("CLEAR-CACHES", clearCacheListener));
+    mockService("action", {
+        doActionButton(params) {
+            expect.step(`action executed ${params.name}`);
+        },
+    });
+    await mountView({
+        type: "form",
+        arch: /* xml */ `
+            <form js_class="base_settings">
+                <app string="CRM" name="crm">
+                    <field name="foo" />
+                    <button type="object" name="mymethod" class="myBtn"/>
+                </app>
+            </form>
+        `,
+        resModel: "res.config.settings",
+    });
+    await contains(".o_field_boolean input[type='checkbox']").click();
+    await contains(".myBtn").click();
+    await contains(".modal .btn-secondary:eq(1)").click();
+    expect.verifySteps(["action executed mymethod"]);
+
+    await contains(".o_field_boolean input[type='checkbox']").click();
+    await contains(".o_form_button_save").click();
+    expect.verifySteps(["CLEAR-CACHES", "action executed execute"]);
+});
+
 test("clicking on a button with noSaveDialog will not show discard warning", async () => {
     onRpc("has_group", () => true);
     expect.assertions(4);
@@ -2209,11 +2240,17 @@ test("Discard button clean the settings view", async () => {
 
 test("standalone field labels with string inside a settings page", async () => {
     let compiled = undefined;
+    let settingsId;
     patchWithCleanup(SettingsFormCompiler.prototype, {
         compile() {
             const _compiled = super.compile(...arguments);
             compiled = _compiled;
             return _compiled;
+        },
+        compileApp() {
+            const settingsApp = super.compileApp(...arguments);
+            settingsId = settingsApp.getAttribute("tabId").slice(1, -1);
+            return settingsApp;
         },
     });
 
@@ -2234,8 +2271,8 @@ test("standalone field labels with string inside a settings page", async () => {
 
     expect("label.highhopes").toHaveText(`My" little ' Label`);
     const expectedCompiled = /* xml */ `
-            <SettingsPage slots="{NoContentHelper:__comp__.props.slots.NoContentHelper}" initialTab="__comp__.props.initialApp" t-slot-scope="settings" modules="[{&quot;key&quot;:&quot;crm&quot;,&quot;string&quot;:&quot;CRM&quot;,&quot;imgurl&quot;:&quot;${MOCK_IMAGE}&quot;}]" anchors="[{&quot;app&quot;:&quot;crm&quot;,&quot;settingId&quot;:&quot;setting_id&quot;,&quot;fieldNames&quot;:[&quot;display_name&quot;]}]">
-                <SettingsApp key="\`crm\`" string="\`CRM\`" imgurl="\`${MOCK_IMAGE}\`" selectedTab="settings.selectedTab">
+            <SettingsPage slots="{NoContentHelper:__comp__.props.slots.NoContentHelper}" initialTab="__comp__.props.initialApp" t-slot-scope="settings" modules="[{&quot;key&quot;:&quot;crm&quot;,&quot;string&quot;:&quot;CRM&quot;,&quot;imgurl&quot;:&quot;${MOCK_IMAGE}&quot;,&quot;id&quot;:&quot;${settingsId}&quot;}]" anchors="[{&quot;app&quot;:&quot;crm&quot;,&quot;settingId&quot;:&quot;setting_id&quot;,&quot;fieldNames&quot;:[&quot;display_name&quot;]}]">
+                <SettingsApp key="\`crm\`" string="\`CRM\`" imgurl="\`${MOCK_IMAGE}\`" selectedTab="settings.selectedTab" tabId="\`${settingsId}\`">
                     <SearchableSetting info="\`\`" title="\`\`"  help="\`\`" companyDependent="false" documentation="\`\`" record="__comp__.props.record" id="\`setting_id\`" string="\`\`" addLabel="true"  fieldLabels="[{fieldId: 'display_name_0', string: \`My&quot; little '  Label\`}]">
                         <FormLabel id="'display_name_0'" fieldName="'display_name'" record="__comp__.props.record" fieldInfo="__comp__.props.archInfo.fieldNodes['display_name_0']" className="&quot;highhopes&quot;" string="\`My&quot; little '  Label\`"/>
                         <Field id="'display_name_0'" name="'display_name'" record="__comp__.props.record" fieldInfo="__comp__.props.archInfo.fieldNodes['display_name_0']" readonly="__comp__.props.readonly"/>

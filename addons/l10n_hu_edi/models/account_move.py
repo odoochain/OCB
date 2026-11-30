@@ -13,7 +13,6 @@ from odoo.http import request
 from odoo.exceptions import LockError, UserError, ValidationError
 from odoo.tools import BinaryBytes, formatLang, float_compare, float_is_zero, float_round, float_repr, cleanup_xml_node, groupby
 from odoo.tools.misc import split_every
-from odoo.tools.bank_account_number import normalize_account_number
 from odoo.addons.l10n_hu_edi.models.l10n_hu_edi_connection import format_bool, L10nHuEdiConnection, L10nHuEdiConnectionError
 
 _logger = logging.getLogger(__name__)
@@ -31,7 +30,8 @@ class AccountMove(models.Model):
             ("OTHER", "Other"),
         ],
         string="Payment mode",
-        help="NAV expected payment mode of the invoice.",
+        help="NAV expected payment mode of the invoice. When empty, the payment mode of the payment method of "
+             "the invoice is used: cash for a cash journal, transfer for a bank journal.",
     )
 
     # === EDI Fields === #
@@ -125,15 +125,62 @@ class AccountMove(models.Model):
 
     # === Computes === #
 
+    @api.depends('l10n_hu_payment_mode')
+    def _compute_invoice_cash_rounding_id(self):
+        # Hungarian invoices paid in cash only according to their NAV payment mode get the cash rounding of the cash
+        # journals, and lose it when they are no longer paid in cash.
+        super()._compute_invoice_cash_rounding_id()
+        hu_moves = self.filtered(lambda move: (
+            move.country_code == 'HU'
+            and move.state == 'draft'
+            and move.is_sale_document(include_receipts=True)
+        ))
+        if not hu_moves:
+            return
+        CashRounding = self.env['account.cash.rounding']
+        cash_roundings = CashRounding.search([
+            *CashRounding._check_company_domain(hu_moves.company_id),
+            ('payment_method_line_ids.journal_id.type', '=', 'cash'),
+        ])
+        for move in hu_moves:
+            if move.l10n_hu_payment_mode == 'CASH':
+                if not move.invoice_cash_rounding_id:
+                    move.invoice_cash_rounding_id = next((
+                        cash_rounding
+                        for cash_rounding in cash_roundings
+                        if (not cash_rounding.company_id or cash_rounding.company_id == move.company_id)
+                        and (not cash_rounding.currency_ids or move.currency_id in cash_rounding.currency_ids)
+                        and (not cash_rounding.partner_category_ids or move.partner_id.category_id & cash_rounding.partner_category_ids)
+                    ), False)
+            elif (
+                move.invoice_cash_rounding_id in cash_roundings
+                and move.preferred_payment_method_line_id not in move.invoice_cash_rounding_id.payment_method_line_ids
+            ):
+                move.invoice_cash_rounding_id = False
+
     @api.depends('delivery_date')
     def _compute_expected_currency_rate(self):
         super()._compute_expected_currency_rate()
+
+    def _l10n_hu_edi_get_payment_mode(self):
+        """ The NAV payment mode of the invoice: the one set on the invoice, otherwise the one of the journal of its
+        payment method for customer invoices (cash journal: cash, bank journal: transfer). """
+        self.ensure_one()
+        if self.l10n_hu_payment_mode or not self.is_sale_document():
+            return self.l10n_hu_payment_mode
+        return {'cash': 'CASH', 'bank': 'TRANSFER'}.get(self.preferred_payment_method_line_id.journal_id.type, False)
 
     def _get_invoice_currency_rate_date(self):
         self.ensure_one()
         if self.country_code == 'HU' and self.delivery_date:
             return self.delivery_date
         return super()._get_invoice_currency_rate_date()
+
+    def _get_default_currency_rate_date(self):
+        self.ensure_one()
+        if self.country_code == 'HU' and self.delivery_date:
+            return self.delivery_date
+        return super()._get_default_currency_rate_date()
 
     @api.depends('l10n_hu_edi_messages')
     def _compute_message_html(self):
@@ -276,19 +323,18 @@ class AccountMove(models.Model):
         return chain_invoices
 
     def _l10n_hu_get_currency_rate(self):
-        """ Get the invoice currency / HUF rate.
-
-            We don't use `invoice_currency_rate` to avoid rounding error as 1/0.002470 ≃ 404.87,
-            and we want exactly 404.87, i.e. the rate given by the MNB of Hungary, to avoid NAV error
-            upon XML submission.
-        """
+        """ Get the invoice currency / HUF rate. """
         self.ensure_one()
-        return self.env['res.currency']._get_conversion_rate(
-            from_currency=self.currency_id,
-            to_currency=self.env.ref('base.HUF'),
-            company=self.company_id,
-            date=self._get_invoice_currency_rate_date(),
-        )
+
+        if self.company_currency_id == self.env.ref('base.HUF'):
+            return 1 / self.invoice_currency_rate
+        else:
+            return self.env['res.currency']._get_conversion_rate(
+                from_currency=self.currency_id,
+                to_currency=self.env.ref('base.HUF'),
+                company=self.company_id,
+                date=self._get_invoice_currency_rate_date(),
+            )
 
     def _l10n_hu_edi_set_chain_index(self):
         """ Set the l10n_hu_invoice_chain_index field. """
@@ -463,12 +509,8 @@ class AccountMove(models.Model):
             # If we come from the 'cancelled' state, this means the previous XML had been confirmed
             # before it was cancelled.
             # In that case, we want to keep it as a regular invoice attachment, for future reference.
-            if invoice.l10n_hu_edi_state == 'cancelled':
-                self.env['ir.attachment'].search([
-                    ('res_model', '=', self._name),
-                    ('res_id', '=', invoice.id),
-                    ('res_field', '=', 'l10n_hu_edi_attachment'),
-                ]).write({
+            if invoice.l10n_hu_edi_state == 'cancelled' and (xml := invoice.l10n_hu_edi_attachment):
+                self.env['ir.attachment'].browse(xml.attachment_id).write({
                     'res_field': False,
                     'name': f'{invoice.name.replace("/", "_")}_cancelled_{invoice.l10n_hu_edi_transaction_code}.xml',
                 })
@@ -476,19 +518,15 @@ class AccountMove(models.Model):
             # Set chain index
             invoice._l10n_hu_edi_set_chain_index()
 
-            # Generate XML
-            invoice.l10n_hu_edi_attachment = BinaryBytes(invoice._l10n_hu_edi_generate_xml())
+            # Freeze the payment mode sent to NAV, so that it no longer follows the payment method
+            if not invoice.l10n_hu_payment_mode:
+                invoice.l10n_hu_payment_mode = invoice._l10n_hu_edi_get_payment_mode()
 
-            # Set name & mimetype on newly-created attachment.
-            attachment = self.env['ir.attachment'].search([
-                ('res_model', '=', self._name),
-                ('res_id', '=', invoice.id),
-                ('res_field', '=', 'l10n_hu_edi_attachment'),
-            ])
-            attachment.write({
-                'name': invoice.l10n_hu_edi_attachment_filename,
-                'mimetype': 'application/xml',
-            })
+            # Generate XML
+            invoice.l10n_hu_edi_attachment = BinaryBytes(
+                invoice._l10n_hu_edi_generate_xml(),
+                filename=invoice.l10n_hu_edi_attachment_filename,
+            )
 
         # Batch by company, with max 100 invoices per batch.
         for __, batch_company in groupby(invoices_sorted, lambda m: m.company_id):
@@ -828,13 +866,6 @@ class AccountMove(models.Model):
             else:
                 return {'third_state_tax_id': partner.vat}
 
-        def format_bank_account_number(bank_account):
-            # Normalize IBANs (no spaces!)
-            if bank_account.account_type == 'iban':
-                return normalize_account_number(bank_account.account_number)
-            else:
-                return bank_account.account_number
-
         supplier = self.company_id.partner_id
         customer = self.partner_id.commercial_partner_id
 
@@ -854,12 +885,12 @@ class AccountMove(models.Model):
             'base_invoice': base_invoice if base_invoice != self else None,
             'supplier': supplier,
             'supplier_vat_data': get_vat_data(supplier, self.fiscal_position_id.foreign_vat),
-            'supplierBankAccountNumber': format_bank_account_number(supplier_bank),
+            'supplierBankAccountNumber': supplier_bank.sanitized_account_number,
             'individualExemption': self.company_id.l10n_hu_tax_regime == 'ie',
             'customer': customer,
             'customerVatStatus': (not customer.is_company and 'PRIVATE_PERSON') or (customer.country_code == 'HU' and 'DOMESTIC') or 'OTHER',
             'customer_vat_data': get_vat_data(customer) if customer.is_company else None,
-            'customerBankAccountNumber': format_bank_account_number(customer_bank),
+            'customerBankAccountNumber': customer_bank.sanitized_account_number,
             'smallBusinessIndicator': self.company_id.l10n_hu_tax_regime == 'sb',
             'exchangeRate': currency_rate,
             'cashAccountingIndicator': self.company_id.l10n_hu_tax_regime == 'ca',
@@ -908,10 +939,11 @@ class AccountMove(models.Model):
                     last_reconciled_payment = reconciled_moves.filtered(lambda m: m.origin_payment_id or m.statement_line_id).sorted('date', reverse=True)[:1]
 
                     if last_reconciled_payment:
+                        paid_advance_invoice = advance_invoices.filtered(lambda m: last_reconciled_payment in m._get_reconciled_amls().move_id)[0]
                         line_values.update({
-                            'advanceOriginalInvoice': advance_invoices.filtered(lambda m: last_reconciled_payment in m._get_reconciled_amls().move_id)[0].name,
+                            'advanceOriginalInvoice': paid_advance_invoice.name,
                             'advancePaymentDate': last_reconciled_payment.date,
-                            'advanceExchangeRate': last_reconciled_payment._l10n_hu_get_currency_rate(),
+                            'advanceExchangeRate': paid_advance_invoice._l10n_hu_get_currency_rate(),
                         })
 
             if line.display_type == 'product':
@@ -1052,9 +1084,14 @@ class AccountMove(models.Model):
                     invert_dict(tax_group, fields_to_reverse)
 
         currency_huf = self.env.ref('base.HUF')
-        tax_totals['total_vat_amount_in_huf'] = sum(
-            line.balance for line in self.line_ids.filtered(lambda l: l.tax_line_id.l10n_hu_tax_type)
-        ) * (1 if self.is_purchase_document() else -1)
+        vat_lines = self.line_ids.filtered(lambda l: l.tax_line_id.l10n_hu_tax_type)
+        if self.company_id.currency_id == currency_huf:
+            total_vat_huf = sum(vat_lines.mapped('balance'))
+        else:
+            huf_rate = self._l10n_hu_get_currency_rate()
+            total_vat_huf = sum(currency_huf.round(huf_rate * line.amount_currency) for line in vat_lines)
+
+        tax_totals['total_vat_amount_in_huf'] = currency_huf.round(total_vat_huf) * (1 if self.is_purchase_document() else -1)
         tax_totals['formatted_total_vat_amount_in_huf'] = formatLang(
             self.env, tax_totals['total_vat_amount_in_huf'], currency_obj=currency_huf
         )

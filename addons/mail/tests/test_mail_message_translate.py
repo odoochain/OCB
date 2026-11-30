@@ -9,6 +9,8 @@ import requests
 from odoo.tests.common import HttpCase, JsonRpcException, new_test_user, tagged
 from odoo.tools import mute_logger
 
+from odoo.addons.mail.tests.common import mail_new_test_user
+
 SAMPLE = {
     "text": "<p>Al mal tiempo, buena cara.</p>",
     "src": "es",
@@ -71,11 +73,12 @@ class TestTranslationController(HttpCase):
         if f"/v2/?key={self.api_key}" in url:
             return {"translations": [{"translatedText": SAMPLE[data.get("target")]}]}
 
-    def _mock_translation_request(self, data, user=None):
+    def _mock_translation_request(self, data, user=None, cookies=None):
         with patch.object(requests, "post", self._patched_post):
             user = user or self.env.user
             return self.make_jsonrpc_request(
-                "/mail/message/translate", data, cookies={"frontend_lang": user.lang}
+                "/mail/message/translate", data,
+                cookies=dict({"frontend_lang": user.lang}, **(cookies or {})),
             )
 
     def test_update_message(self):
@@ -116,6 +119,52 @@ class TestTranslationController(HttpCase):
         self.assertEqual(self.env["mail.message.translation"].search_count([]), 2)
         # No API request should be sent if a translation value or source already exists.
         self.assertEqual(self.request_count, 3)
+
+    def test_translation_regional_lang(self):
+        self.env["res.lang"]._activate_lang("zh_CN")
+        self.env["res.lang"]._activate_lang("zh_TW")
+        alice_user = mail_new_test_user(self.env, "alice_user", lang="zh_CN")
+        user_employee = mail_new_test_user(self.env, "user_employee", lang="zh_TW")
+        simplified, traditional = "<p>天气不好，笑脸相迎。</p>", "<p>天氣不好，笑臉相迎。</p>"
+        with patch.dict(SAMPLE, {"zh": simplified, "zh-CN": simplified, "zh-TW": traditional}):
+            for user, body in [(alice_user, simplified), (user_employee, traditional)]:
+                self.authenticate(user.login, user.login)
+                result = self._mock_translation_request({"message_id": self.message.id}, user=user)
+                self.assertEqual(result["body"], body)
+        self.assertEqual(
+            self.env["mail.message.translation"].search([]).mapped("target_lang"),
+            ["zh-CN", "zh-TW"],
+        )
+
+    def test_translation_website_visitor(self):
+        user_admin = self.env.ref("base.user_admin")
+        user_public = self.env.ref("base.public_user")
+        user_public.write({'lang': 'en_US'})
+
+        guest = self.env["mail.guest"].create({"name": "Guest"})
+        test_group = self.env["discuss.channel"].create({"name": "Group", "channel_type": "group"})
+        test_group._add_members(guests=guest, partners=user_admin.partner_id)
+        message = self.env["mail.message"].with_user(user_admin).create(
+            {
+                "body": SAMPLE["text"],
+                "model": "discuss.channel",
+                "res_id": test_group.id,
+                "message_type": "comment",
+                "subtype_id": self.env.ref("mail.mt_comment").id,
+            }
+        )
+
+        result = self._mock_translation_request(
+            {"message_id": message.id},
+            user=user_public,
+            cookies={
+                'frontend_lang': 'fr_FR',
+                guest._cookie_name: guest._format_auth_cookie(),
+            }
+        )
+        self.assertFalse(result.get("error"))
+        self.assertEqual(result["body"], SAMPLE["fr"])
+        self.assertEqual(result["lang_name"], SAMPLE["lang"]["fr"])
 
     def test_invalid_api_key(self):
         self.env["ir.config_parameter"].set_str("mail.google_translate_api_key", "INVALIDKEY")

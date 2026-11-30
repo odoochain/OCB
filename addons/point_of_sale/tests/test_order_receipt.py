@@ -1,5 +1,6 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
+import base64
 import logging
 from datetime import datetime
 from unittest.mock import patch
@@ -54,6 +55,7 @@ class TestPosOrderReceipt(TestPointOfSaleHttpCommon, CommonPosTest):
         self.example_partner = self.env['res.partner'].create({
             'name': 'Example Partner',
             'street': '123 Example St',
+            'street2': 'Apt 4B',
             'city': 'Example City',
             'zip': '12345',
             'country_id': self.env.ref('base.us').id,
@@ -207,8 +209,8 @@ class TestPosOrderReceipt(TestPointOfSaleHttpCommon, CommonPosTest):
             'receipt_header': 'This is a test header for receipt',
             'receipt_footer': 'This is a test footer for receipt',
             'logo': BinaryBytes(image.encode()),
+            'iface_tax_included': "total",
         })
-        self.main_pos_config.with_user(self.pos_user).open_ui()
         data = {
             'frontend_data': None,
             'backend_data': None,
@@ -219,12 +221,22 @@ class TestPosOrderReceipt(TestPointOfSaleHttpCommon, CommonPosTest):
             data['frontend_data'] = frontend_data
             data['backend_data'] = backend_data
 
-        with patch.object(self.env.registry['pos.order'], 'get_order_frontend_receipt_data', get_order_frontend_receipt_data, create=True):
-            self.start_pos_tour("test_receipt_data")
-            self.compare_receipt_data(data['frontend_data'], data['backend_data'])
+        def run_tour_and_compare():
+            with patch.object(self.env.registry['pos.order'], 'get_order_frontend_receipt_data', get_order_frontend_receipt_data, create=True):
+                self.start_pos_tour("test_receipt_data")
+                self.compare_receipt_data(data['frontend_data'], data['backend_data'])
 
-            logo_image = data['backend_data']['image']['logo']
-            self.assertTrue(logo_image.startswith('data:image/svg+xml;base64,'))
+        self.main_pos_config.with_user(self.pos_user).open_ui()
+        session = self.main_pos_config.current_session_id
+        run_tour_and_compare()
+        session.close_session_from_ui()
+
+        self.main_pos_config.iface_tax_included = "subtotal"
+        self.main_pos_config.with_user(self.pos_user).open_ui()
+        run_tour_and_compare()
+
+        logo_image = data['backend_data']['image']['logo']
+        self.assertTrue(logo_image.startswith('data:image/svg+xml;base64,'))
 
     def compare_change_receipt_data(self, frontend, backend):
         for key, value in frontend.items():
@@ -426,6 +438,57 @@ class TestPosOrderReceipt(TestPointOfSaleHttpCommon, CommonPosTest):
             product_ids = [d['product_id'] for d in ticket['changes']['data']]
             self.assertEqual(product_ids, [product_a.id], "Standalone ticket should only have product A")
 
+    def test_group_by_categ_receipts(self):
+        """Customer receipt lines and preparation ticket groups follow the PoS category sequence."""
+        food, drinks = self.env['pos.category'].create([
+            {'name': 'Food', 'sequence': 2},
+            {'name': 'Drinks', 'sequence': 1},
+        ])
+        lemonade, napkins, cheeseburger, cola, fries = self.env['product.product'].create([
+            {'name': name, 'available_in_pos': True, 'pos_categ_ids': categ.ids}
+            for name, categ in [
+                ('Lemonade', drinks),
+                ('Napkins', self.env['pos.category']),
+                ('Cheeseburger', food),
+                ('Cola', drinks),
+                ('Fries', food),
+            ]
+        ])
+        burger_menu = self.env['product.product'].create({
+            'name': 'Burger Menu',
+            'type': 'combo',
+            'available_in_pos': True,
+            'combo_ids': [Command.create({
+                'name': 'Menu Combo',
+                'combo_item_ids': [Command.create({'product_id': p.id}) for p in cheeseburger | cola],
+            })],
+            'pos_categ_ids': food.ids,
+        })
+        self.main_pos_config.iface_group_by_categ = True
+
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [
+                {'product_id': product.id, 'qty': 1}
+                for product in [lemonade, napkins, burger_menu, cheeseburger, cola, fries]
+            ],
+        })
+        menu_line = order.lines.filtered(lambda l: l.product_id == burger_menu)
+        order.lines.filtered(lambda l: l.product_id in cheeseburger | cola).combo_parent_id = menu_line
+
+        receipt_lines = order.order_receipt_generate_data()['lines']
+        self.assertEqual(
+            [line['product_data']['display_name'] for line in receipt_lines],
+            ['Lemonade', 'Burger Menu', 'Cheeseburger', 'Cola', 'Fries', 'Napkins'],
+        )
+
+        changes = order._generate_preparation_change_for_categories(set((food | drinks).ids))
+        groups = order._generate_preparation_receipt_data(changes)[0]['changes']['groupedData']
+        self.assertEqual(
+            [(group['name'], [line['basic_name'] for line in group['data']]) for group in groups],
+            [('Drinks', ['Lemonade', 'Burger Menu', 'Cola']), ('Food', ['Burger Menu', 'Cheeseburger', 'Fries'])],
+        )
+
     def test_total_item_count(self):
         setup_product_combo_items(self)
         self.weighted_product = self.env['product.template'].create({
@@ -530,3 +593,222 @@ class TestPosOrderReceipt(TestPointOfSaleHttpCommon, CommonPosTest):
             '08/28/2026 06:15:00 PM',
             "a pickup on another day needs its date spelled out",
         )
+
+    def _create_receipt_printer(self, **vals):
+        return self.env['pos.printer'].create({
+            'name': 'Receipt Printer',
+            'printer_type': 'epson_epos',
+            'printer_ip': '0.0.0.0',
+            'use_type': 'receipt',
+            **vals,
+        })
+
+    def test_receipt_print_data_without_printer(self):
+        """
+        Without a receipt printer, the backend can only use the browser printing flow.
+        """
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [{'product_id': self.example_simple_product.product_variant_id.id, 'qty': 1}],
+        })
+
+        data = order.get_receipt_print_data()
+        self.assertFalse(data['printers'])
+        self.assertIn('pos-receipt', data['receipt_html'])
+
+    def test_receipt_print_data_with_printers(self):
+        """
+        Each usable printer gets a receipt, ready to be sent to it by the client.
+        """
+        printer = self._create_receipt_printer(paper_size='58')
+        label_printer = self._create_receipt_printer(name='Label Printer', paper_size='label')
+        self.main_pos_config.write({
+            'receipt_printer_ids': [Command.set((printer + label_printer).ids)],
+        })
+
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [{'product_id': self.example_simple_product.product_variant_id.id, 'qty': 1}],
+        })
+        data = order.get_receipt_print_data()
+
+        self.assertEqual(
+            [p['id'] for p in data['printers']], printer.ids,
+            "Label printers expect ZPL, they can't print the receipt template",
+        )
+        self.assertEqual(data['printers'][0]['printer_ip'], '0.0.0.0')
+        self.assertIn('<epos-print', data['printers'][0]['receipt'])
+        self.assertIn('pos-receipt', data['receipt_html'])
+
+    def test_receipt_print_format(self):
+        """
+        Printers behind an IoT box are given an image, the ePOS ones a document.
+        """
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [{'product_id': self.example_simple_product.product_variant_id.id, 'qty': 1}],
+        })
+        self.assertIn('<epos-print', order._order_receipt_generate_for_format('epos', '80'))
+        self.assertTrue(
+            base64.b64decode(order._order_receipt_generate_for_format('image', '80')),
+            "An IoT box expects the receipt as a base64 image",
+        )
+
+    def test_receipt_paper_style(self):
+        """
+        The receipt is rendered for the paper size of the printer it is sent to.
+        """
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [{'product_id': self.example_simple_product.product_variant_id.id, 'qty': 1}],
+        })
+        self.assertIn('width: 360px', order._order_receipt_paper_style_css('58'))
+        self.assertIn('width: 512px', order._order_receipt_paper_style_css('80'))
+        self.assertIn('width: 240px', order._order_receipt_paper_style_css('tm_l100_40'))
+        self.assertIn(
+            'width: 512px', order._order_receipt_paper_style_css(False),
+            "An unknown paper size falls back on the size the receipt is designed for",
+        )
+
+    def test_receipt_line_name_uses_full_product_name(self):
+        """
+        Orders printed from the server (e.g. self-order) must show the line's
+        attribute values, like the receipts generated by the POS frontend.
+        """
+        self.main_pos_config.with_user(self.pos_user).open_ui()
+        product = self.example_simple_product.product_variant_id
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [
+                {'product_id': product.id, 'qty': 1, 'full_product_name': f"{product.name} (40)"},
+                {'product_id': product.id, 'qty': 1},
+            ],
+        })
+        names = [line['product_data']['display_name'] for line in order._order_receipt_generate_line_data()]
+        self.assertEqual(names, [f"{product.name} (40)", product.display_name])
+
+    def test_change_receipt_customer_info_with_preset_and_partner(self):
+        """
+        A delivery/takeout preset order's preparation ticket carries the customer's
+        address, phone and email so kitchen/delivery staff have what they need.
+        """
+        self.main_pos_config.with_user(self.pos_user).open_ui()
+        order = self._create_receipt_test_order('2026-08-27 11:16:53')
+        order.partner_id = self.example_partner
+        order.mobile = '+1 202-555-0143'
+        self.assertTrue(order.mobile)
+
+        customer = self._get_preparation_extra_data(order)['customer']
+
+        self.assertEqual(customer, {
+            'email': self.example_partner.email,
+            'phone': order.mobile,
+            'address': '123 Example St, Apt 4B, Example City 12345, United States',
+        })
+
+    def test_change_receipt_no_customer_info_without_preset(self):
+        """
+        Regular counter orders (no preset) never show a customer section on the prep ticket,
+        even when a partner is set on the order.
+        """
+        self.main_pos_config.with_user(self.pos_user).open_ui()
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [{'product_id': self.example_simple_product.product_variant_id.id, 'qty': 1}],
+        })
+        order.partner_id = self.example_partner
+
+        self.assertFalse(self._get_preparation_extra_data(order)['customer'])
+
+    def test_change_receipt_no_customer_info_when_preset_partner_has_no_details(self):
+        """
+        A preset order without any contact details on file must not show an empty
+        customer section on the prep ticket.
+        """
+        self.main_pos_config.with_user(self.pos_user).open_ui()
+        order = self._create_receipt_test_order('2026-08-27 11:16:53')
+
+        self.assertFalse(self._get_preparation_extra_data(order)['customer'])
+
+    def _create_receipt_combo_order(self):
+        product_b = self.env['product.product'].create({
+            'name': 'Combo Child B',
+            'available_in_pos': True,
+            'list_price': 6.0,
+            'taxes_id': False,
+        })
+        product_c = self.env['product.product'].create({
+            'name': 'Combo Child C',
+            'available_in_pos': True,
+            'list_price': 4.0,
+            'taxes_id': False,
+        })
+        combo = self.env['product.combo'].create({
+            'name': 'Receipt Combo',
+            'combo_item_ids': [
+                Command.create({'product_id': product_b.id}),
+                Command.create({'product_id': product_c.id}),
+            ],
+        })
+        combo_product = self.env['product.template'].create({
+            'name': 'Receipt Combo Product',
+            'type': 'combo',
+            'combo_ids': [Command.link(combo.id)],
+            'list_price': 10.0,
+            'taxes_id': False,
+        }).product_variant_id
+
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'line_data': [
+                {'product_id': combo_product.id, 'qty': 1, 'price_unit': 0},
+                {'product_id': product_b.id, 'qty': 1},
+                {'product_id': product_c.id, 'qty': 1},
+            ],
+        })
+        parent_line = order.lines.filtered(lambda l: l.product_id == combo_product)
+        (order.lines - parent_line).write({'combo_parent_id': parent_line.id})
+        return order, parent_line
+
+    def test_receipt_combo_parent_line_shows_combo_total(self):
+        """
+        The combo price is spread over the child lines, the parent line is at 0.
+        The receipt must show the combo total on the parent line.
+        """
+        order, parent_line = self._create_receipt_combo_order()
+
+        lines = {line['id']: line for line in order._order_receipt_generate_line_data()}
+        self.assertEqual(lines[parent_line.id]['price_subtotal_incl'], order._order_receipt_format_currency(10.0))
+
+    def test_receipt_combo_refund_parent_line_shows_combo_total(self):
+        """
+        A backend refund must link the refunded combo child lines to the refunded
+        parent line, so the refund receipt shows the combo total on the parent line.
+        """
+        order, parent_line = self._create_receipt_combo_order()
+
+        refund = order._refund()
+        refund_parent_line = refund.lines.filtered(lambda l: l.refunded_orderline_id == parent_line)
+        self.assertEqual(refund_parent_line.combo_line_ids, refund.lines - refund_parent_line)
+
+        lines = {line['id']: line for line in refund._order_receipt_generate_line_data()}
+        self.assertEqual(lines[refund_parent_line.id]['price_subtotal_incl'], refund._order_receipt_format_currency(10.0))
+
+    def test_receipt_partner_address_with_preset(self):
+        preset = self.env['pos.preset'].create({
+            'name': 'Delivery',
+            'identification': 'address',
+        })
+        order, _ = self.create_backend_pos_order({
+            'pos_config': self.main_pos_config,
+            'order_data': {
+                'partner_id': self.example_partner.id,
+                'preset_id': preset.id,
+            },
+            'line_data': [
+                {'product_id': self.example_simple_product.product_variant_id.id, 'qty': 1},
+            ],
+        })
+        receipt_html = order.order_receipt_generate_html()
+        self.assertIn('123 Example St', receipt_html)
+        self.assertIn('Apt 4B', receipt_html)

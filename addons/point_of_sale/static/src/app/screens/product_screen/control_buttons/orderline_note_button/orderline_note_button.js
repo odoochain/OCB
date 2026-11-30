@@ -45,7 +45,7 @@ export class NoteButton extends Component {
             await this.pos.addLineToCurrentOrder({
                 product_tmpl_id: selectedOrderline.product_id.product_tmpl_id,
                 qty: qtyToAdd,
-                note: payload,
+                [this.type === "internal" ? "note" : "customer_note"]: payload,
             });
             selectedOrderline.qty = savedQuantity;
             for (const line of selectedOrderline.combo_line_ids) {
@@ -62,7 +62,7 @@ export class NoteButton extends Component {
         if (this.type === "internal" || !selectedLine) {
             buttons = this.pos.models["pos.note"].readAll().map((note) => ({
                 label: note.name,
-                class: note.color ? `o_colorlist_item_color_${note.color}` : "",
+                class: note.color ? `o_colorlist_color o_colorlist_color_${note.color}` : "",
             }));
         }
 

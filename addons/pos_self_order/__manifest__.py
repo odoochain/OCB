@@ -38,6 +38,7 @@
             # Remove CSS files since we're not testing the UI with hoot in PoS self order
             # CSS files make html_editor tests fail
             ('remove', 'pos_self_order/static/src/**/*.scss'),
+            ('remove', 'pos_self_order/static/src/**/*.css'),
 
             # Re-include debug and router files that were removed in point_of_sale.base_app
             # but are required for running unit tests
@@ -76,7 +77,7 @@
             "web/static/src/views/fields/input_field_hook.js",
             "web/static/src/core/model_field_selector/model_field_selector_popover.js",
             "web/static/src/core/model_field_selector/model_field_selector_popover.xml",
-            "web/static/src/core/model_field_selector/model_field_selector_popover.scss",
+            "web/static/src/core/model_field_selector/model_field_selector_popover.css",
             'web/static/src/core/currency.js',
             'barcodes/static/src/barcode_plugin.js',
             'point_of_sale/static/src/utils.js',

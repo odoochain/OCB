@@ -38,6 +38,11 @@ class TestApp extends App {
     test = true;
     scope = new TestScope(this);
 
+    constructor(config) {
+        super(config);
+        this.env = config.config.env;
+    }
+
     destroy() {
         this.scope.finalize(() => {});
         super.destroy();
@@ -287,13 +292,15 @@ export function restoreRegistry(registry) {
 }
 
 /**
+ * @template {any[]} [P=any[]]
  * @template [T=void]
- * @param {() => T} fn
+ * @param {(...args: P) => T} fn
+ * @param {P} args
  * @returns {Promise<T>}
  */
-export async function runTestScope(fn) {
+export async function runTestScope(fn, ...args) {
     const app = getTestApp() || (await makeTestApp());
-    return app.scope.run(fn);
+    return app.scope.run(fn, ...args);
 }
 
 /**

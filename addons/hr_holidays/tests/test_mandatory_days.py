@@ -15,14 +15,17 @@ class TestHrLeaveMandatoryDays(TransactionCase):
     def setUpClass(cls):
         super().setUpClass()
 
+        cls.company = cls.add_class_company('base.test_company', {
+            'name': 'super company',
+            'country_id': cls.env.ref('base.us').id,
+        })
+        cls.env.company.country_id = cls.env.ref('base.us')
+
         cls.default_calendar = cls.env['resource.calendar'].create({
             'name': 'moon calendar',
+            'company_id': cls.company.id,
         })
-
-        cls.company = cls.env['res.company'].create({
-            'name': 'super company',
-            'resource_calendar_id': cls.default_calendar.id,
-        })
+        cls.company.resource_calendar_id = cls.default_calendar
 
         cls.employee_user = new_test_user(cls.env, login='user', groups='base.group_user,hr_holidays.group_hr_holidays_employee', company_ids=[(6, 0, cls.company.ids)], company_id=cls.company.id)
         cls.manager_user = new_test_user(cls.env, login='manager', groups='base.group_user,hr_holidays.group_hr_holidays_manager', company_ids=[(6, 0, cls.company.ids)], company_id=cls.company.id)
@@ -57,7 +60,7 @@ class TestHrLeaveMandatoryDays(TransactionCase):
             'request_unit': 'day',
             'unit_of_measure': 'day',
             'count_as': 'absence',
-            'country_id': False,
+            'country_id': cls.company.country_id.id,
         })
 
         cls.mandatory_day = cls.env['hr.leave.mandatory.day'].create({

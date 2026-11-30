@@ -42,14 +42,14 @@ export const muteAction = {
     badge: ({ store }) =>
         store.rtc.microphonePermission !== "granted" || store.rtc.showMicrophoneSilentWarning,
     badgeIcon: "priority_high",
-    condition: ({ owner, store, channel }) =>
-        channel?.isSelfInCall && (owner.env.inCallMenu || !store.rtc.selfSession?.is_deaf),
+    condition: ({ ancestors, channel, store }) =>
+        channel?.isSelfInCall && (ancestors.inCallMenu || !store.rtc.selfSession?.is_deaf),
     disabledCondition: ({ store }) => store.rtc.showMicrophoneSilentWarning,
     name: ({ store }) => (store.rtc.selfSession?.isMute ? _t("Unmute") : _t("Mute")),
     isActive: ({ store }) => store.rtc.selfSession?.isMute,
-    icon: ({ action, owner, store }) =>
+    icon: ({ action, ancestors, store }) =>
         action.isActive
-            ? store.rtc.selfSession?.is_deaf && !owner.env.inCallMenu
+            ? store.rtc.selfSession?.is_deaf && !ancestors.inCallMenu
                 ? CALL_ICON_DEAFEN
                 : CALL_ICON_MUTED
             : "mic",
@@ -59,7 +59,7 @@ export const muteAction = {
     sequenceGroup: 100,
     setup({ action, owner, store }) {
         if (owner instanceof Component) {
-            this.popover = usePopover(MicrophoneWarning, {
+            const popover = usePopover(MicrophoneWarning, {
                 closeOnClickAway: false,
                 closeOnEscape: false,
                 position: "top-middle",
@@ -68,10 +68,10 @@ export const muteAction = {
                 const hasWarning =
                     store.rtc.showMicrophonePermissionWarning ||
                     store.rtc.showMicrophoneSilentWarning;
-                if (!action.popover.isOpen && action.actionRef() && hasWarning) {
-                    action.popover.open(action.actionRef(), {});
+                if (!popover.isOpen && action.actionRef() && hasWarning) {
+                    popover.open(action.actionRef(), {});
                 } else {
-                    action.popover.close();
+                    popover.close();
                 }
             });
         }
@@ -90,16 +90,7 @@ export const muteAction = {
 registerCallAction("mute", muteAction);
 /** @type {CallActionDefinition} */
 export const quickActionSettings = {
-    // Self's talking bars stand in for the chevron until hovered, as in the call menu.
-    btnClass: "o-discuss-quickVoiceSettings",
-    condition: ({ owner, channel }) => !owner.env.inCallMenu && channel?.isSelfInCall,
-    dropdownComponent: QuickVoiceSettings,
-    dropdownMenuClass: ({ owner }) =>
-        owner.env.inMeetingView
-            ? "o-discuss-CallActionList-menu overflow-x-hidden"
-            : "p-1 overflow-x-hidden",
-    dropdownPosition: "top-end",
-    dropdownTrigger: true,
+    condition: ({ ancestors, channel }) => !ancestors.inCallMenu && channel?.isSelfInCall,
     extraContentComponent: TalkingAudioBars,
     // Only self's session in this very call: the call preview shows the button before joining.
     extraContentComponentProps: ({ channel, store }) => ({
@@ -108,13 +99,14 @@ export const quickActionSettings = {
     icon: "keyboard_arrow_up",
     iconClass: "o-discuss-quickVoiceSettings-chevron",
     name: _t("Voice Settings"),
+    panel: { component: QuickVoiceSettings },
     sequence: 15,
     sequenceGroup: 100,
 };
 registerCallAction("quick-voice-settings", quickActionSettings);
 registerCallAction("deafen", {
-    condition: ({ owner, store, channel }) =>
-        channel?.isSelfInCall && (owner.env.inCallMenu || store.rtc.selfSession?.is_deaf),
+    condition: ({ ancestors, channel, store }) =>
+        channel?.isSelfInCall && (ancestors.inCallMenu || store.rtc.selfSession?.is_deaf),
     name: ({ store }) => (store.rtc.selfSession?.is_deaf ? _t("Undeafen") : _t("Deafen")),
     isActive: ({ store }) => store.rtc.selfSession?.is_deaf,
     icon: ({ action }) => (action.isActive ? CALL_ICON_DEAFEN : "headphones"),
@@ -129,8 +121,8 @@ registerCallAction("deafen", {
 });
 /** @type {CallActionDefinition} */
 export const cameraOnAction = {
-    badge: ({ owner, store, channel }) =>
-        !owner.env.inCallMenu &&
+    badge: ({ ancestors, channel, store }) =>
+        !ancestors.inCallMenu &&
         channel?.default_display_mode === "video_full_screen" &&
         store.rtc.cameraPermission !== "granted",
     badgeIcon: "priority_high",
@@ -165,16 +157,10 @@ export const cameraOnAction = {
 registerCallAction("camera-on", cameraOnAction);
 /** @type {CallActionDefinition} */
 export const quickVideoSettings = {
-    condition: ({ owner, channel }) => !owner.env.inCallMenu && channel?.isSelfInCall,
-    dropdownComponent: QuickVideoSettings,
-    dropdownMenuClass: ({ owner }) =>
-        owner.env.inMeetingView
-            ? "o-discuss-CallActionList-menu overflow-x-hidden"
-            : "p-1 overflow-x-hidden",
-    dropdownPosition: "top-end",
-    dropdownTrigger: true,
+    condition: ({ ancestors, channel }) => !ancestors.inCallMenu && channel?.isSelfInCall,
     icon: "keyboard_arrow_up",
     name: _t("Video Settings"),
+    panel: { component: QuickVideoSettings },
     sequence: 15,
     sequenceGroup: 120,
 };
@@ -186,11 +172,11 @@ registerCallAction("quick-video-settings", quickVideoSettings);
  * @type {CallActionDefinition}
  */
 export const switchCameraAction = {
-    condition: ({ owner, channel, store }) =>
+    condition: ({ ancestors, channel, store }) =>
         channel?.isSelfInCall &&
         isMobileOS() &&
         store.rtc.selfSession?.is_camera_on &&
-        owner.env.inCallMenu,
+        ancestors.inCallMenu,
     name: _t("Switch Camera"),
     isActive: false,
     icon: "refresh",
@@ -248,7 +234,7 @@ registerCallAction("record-call", {
 });
 
 registerCallAction("fullscreen", {
-    btnAttrs: { "data-available-offline": true },
+    availableOffline: true,
     condition: ({ channel, owner, store }) =>
         channel?.isSelfInCall && !owner.env.pipWindow && !store.rtc.isBrowserFullscreen,
     name: _t("Fullscreen"),
@@ -285,7 +271,7 @@ registerCallAction("minimize", {
 });
 registerCallAction("picture-in-picture", {
     condition: ({ owner, channel, store }) =>
-        channel?.isSelfInCall && !store.env.services.ui.isSmall && !owner.env.pipWindow,
+        channel?.isSelfInCall && !store.ui.isSmall() && !owner.env.pipWindow,
     disabledCondition: ({ store }) => store.rtc?.isRemote,
     name: ({ store }) =>
         store.rtc?.isPipMode ? _t("Exit Picture in Picture") : _t("Picture in Picture"),
@@ -303,8 +289,8 @@ registerCallAction("picture-in-picture", {
     tags: ACTION_TAGS.CALL_LAYOUT,
 });
 registerCallAction("change-layout", {
-    condition: ({ channel, owner }) =>
-        channel?.isSelfInCall && !owner.env.inCallMenu && !owner.env.pipWindow,
+    condition: ({ ancestors, channel, owner }) =>
+        channel?.isSelfInCall && !ancestors.inCallMenu && !owner.env.pipWindow,
     name: _t("Change Layout"),
     icon: "view_module",
     onSelected: ({ channel, store }) =>
@@ -339,7 +325,6 @@ registerCallAction("join-back", {
     tags: [ACTION_TAGS.JOIN_LEAVE_CALL, ACTION_TAGS.SUCCESS],
 });
 registerCallAction("join-with-camera", {
-    btnClass: "text-nowrap",
     condition: ({ channel }) =>
         !channel?.isSelfInCall &&
         !channel?.self_member_id?.rtc_inviting_session_id &&

@@ -1,18 +1,29 @@
+import { ImStatusPlugin } from "@mail/core/common/im_status_plugin";
+import { partnerCompareRegistry } from "@mail/core/common/partner_compare";
+import { SoundEffectsPlugin } from "@mail/core/common/sound_effects_plugin";
 import { Store as BaseStore, fields, makeStore } from "@mail/model/export";
 import { formatLocalDateTime, resolveTimeZoneName } from "@mail/utils/common/dates";
-import { attClassObjectToString, generateEmojisOnHtml } from "@mail/utils/common/format";
-import { nestedShallowEqual } from "@mail/utils/common/signal";
+import {
+    attClassObjectToString,
+    generateEmojisOnHtml,
+    getPartnerMentionName,
+} from "@mail/utils/common/format";
 
-import { Plugin, proxy, shallowEqual, usePlugin } from "@odoo/owl";
+import { Plugin, proxy, usePlugin } from "@odoo/owl";
 
 import { location } from "@web/core/browser/browser";
 import { cookie } from "@web/core/browser/cookie";
 import { isMobileOS } from "@web/core/browser/feature_detection";
 import { DebugModePlugin } from "@web/core/debug_mode_plugin";
 import { _t } from "@web/core/l10n/translation";
+import { normalize } from "@web/core/l10n/utils";
 import { rpc } from "@web/core/network/rpc";
+import { NotificationPlugin } from "@web/core/notifications/notification_plugin";
+import { ORM } from "@web/core/orm_plugin";
+import { PopoverPlugin } from "@web/core/popover/popover_plugin";
 import { registry } from "@web/core/registry";
 import { services } from "@web/core/services";
+import { UIPlugin } from "@web/core/ui/ui_plugin";
 import { user } from "@web/core/user";
 import { Mutex } from "@web/core/utils/concurrency";
 import { renderToElement } from "@web/core/utils/render";
@@ -46,7 +57,7 @@ export class Store extends BaseStore {
         return this.self_user?.partner_id || this.self_guest;
     }
     /** @type {{self: import("models").ResPartner | import("models").MailGuest, sequence: number}[]} */
-    selvesBySequence = this.computed(
+    selvesBySequence = this.computedShallowEqual(
         () => {
             const result = [];
             if (this.self_user?.partner_id) {
@@ -57,7 +68,7 @@ export class Store extends BaseStore {
             }
             return result.sort((a, b) => a.sequence - b.sequence);
         },
-        { equals: nestedShallowEqual }
+        { nested: true }
     );
     /** @type {boolean} */
     hasCannedResponses;
@@ -68,10 +79,16 @@ export class Store extends BaseStore {
      * public page.
      */
     inPublicPage = false;
+    /**
+     * Color scheme of the public page.
+     *
+     * @type {"light"|"dark"|undefined}
+     */
+    publicColorScheme;
     /** @type {boolean|undefined} */
     isOdooWhiteTheme;
     odoobot = fields.One("res.partner");
-    useMobileView = this.computed(() => this.store.env.services.ui.isSmall || isMobileOS());
+    useMobileView = this.computed(() => this.store.ui.isSmall() || isMobileOS());
     /** @type {number|undefined} id of the mail.action_discuss action */
     action_discuss_id;
     /** @type {number|undefined} */
@@ -88,18 +105,16 @@ export class Store extends BaseStore {
     menu = { counter: 0 };
     chatHub = this.computed(() => this.ChatHub.insert({}));
     failures = fields.Many("Failure");
-    sortedFailures = this.computed(
-        () =>
-            [...this.failures].sort((f1, f2) => {
-                if (f1.lastMessage?.id && !f2.lastMessage?.id) {
-                    return -1;
-                }
-                if (!f1.lastMessage?.id && f2.lastMessage?.id) {
-                    return 1;
-                }
-                return f2.lastMessage?.id - f1.lastMessage?.id || f2.id - f1.id;
-            }),
-        { equals: shallowEqual }
+    sortedFailures = this.computedShallowEqual(() =>
+        [...this.failures].sort((f1, f2) => {
+            if (f1.lastMessage?.id && !f2.lastMessage?.id) {
+                return -1;
+            }
+            if (!f1.lastMessage?.id && f2.lastMessage?.id) {
+                return 1;
+            }
+            return f2.lastMessage?.id - f1.lastMessage?.id || f2.id - f1.id;
+        })
     );
     /** local settings of the current device (not stored server side) */
     settings = this.computed(() => this.Settings.insert({}));
@@ -179,11 +194,24 @@ export class Store extends BaseStore {
 
     /** @type {DebugModePlugin} */
     debugMode;
+    /** @type {PopoverPlugin} */
+    popover;
+    /** @type {UIPlugin} */
+    ui;
+    /** @type {NotificationPlugin} */
+    notification;
+    /** @type {ORM} */
+    orm;
+    /** @type {SoundEffectsPlugin} */
+    soundEffects;
+    /** @type {ImStatusPlugin} */
+    imStatus;
 
-    discussDropdownMenuClass(ctx) {
+    /** @param {Readonly<Record<string, any>>} [ancestors] @see useAncestors */
+    discussDropdownMenuClass(ancestors) {
         return attClassObjectToString({
             "o-discuss-dropdownMenu d-flex flex-column": true,
-            "o-discussCallTheme": Boolean(ctx?.env?.inDiscussCallTheme),
+            "o-discussCallTheme": Boolean(ancestors?.inDiscussCallTheme),
         });
     }
 
@@ -266,11 +294,11 @@ export class Store extends BaseStore {
      * crash and listeners to be registered twice.
      */
     onStarted() {
-        this.isOdooWhiteTheme = cookie.get("color_scheme") !== "dark" || this.inPublicPage;
+        this.isOdooWhiteTheme = cookie.get("color_scheme") !== "dark";
         navigator.serviceWorker?.addEventListener("message", ({ data = {} }) => {
             const { type, payload } = data;
             if (type === "notification-display-request") {
-                const { correlationId, model, res_id } = payload;
+                const { correlationId, model, res_id, message_id } = payload;
                 const thread = this["mail.thread"].get({ model, id: res_id });
                 let isTabFocused;
                 try {
@@ -278,9 +306,15 @@ export class Store extends BaseStore {
                 } catch {
                     // assumes tab not focused: parent.document from iframe triggers CORS error
                 }
+                const isMessageSeen =
+                    model === "discuss.channel"
+                        ? thread?.channel?.self_member_id?.seen_message_id?.id >= message_id
+                        : thread?.messages.some((m) => m.id === message_id) ||
+                          this["mail.message"].get(message_id)?.needaction === false;
                 if (
                     this.self_user?.im_status === "busy" ||
-                    (isTabFocused && thread?.channel?.isDisplayed)
+                    (isTabFocused && thread?.channel?.isDisplayed) ||
+                    isMessageSeen
                 ) {
                     navigator.serviceWorker.controller?.postMessage({
                         type: "notification-display-response",
@@ -334,7 +368,7 @@ export class Store extends BaseStore {
         return r;
     }
 
-    _fetchStoreDataDebounced() {
+    _flushFetchStoreData() {
         const fetchParams = this.fetchParams;
         this._fetchStoreDataRpc(
             fetchParams.map(([name, params, dataRequest]) => {
@@ -419,16 +453,8 @@ export class Store extends BaseStore {
         await this.env.services["discuss.rtc"].startMeetingCall(channel, { fullscreen: true });
     }
 
-    /**
-     * @param {import("menu_tabs").MenuTabs[keyof import("menu_tabs").MenuTabs]} tabId
-     * @returns Thread types matching the given tab.
-     */
-    tabIdToThreadTypes(tabId) {
-        return tabId === "chat" ? ["chat", "group"] : [tabId];
-    }
-
     handleClickOnLink(ev, thread) {
-        const link = ev.target.closest("a");
+        const link = ev.composedPath()[0].closest("a");
         if (!link) {
             return;
         }
@@ -440,7 +466,7 @@ export class Store extends BaseStore {
                 if (thread) {
                     thread.open({ focus: true });
                 } else {
-                    this.env.services.notification.add(_t("This thread is no longer available."), {
+                    this.notification.add(_t("This thread is no longer available."), {
                         type: "danger",
                     });
                 }
@@ -454,7 +480,7 @@ export class Store extends BaseStore {
             const message = this["mail.message"].get(id);
             const targetThread = message?.thread;
             const showAccessError = () =>
-                this.env.services.notification.add(_t("This conversation isn’t available."), {
+                this.notification.add(_t("This conversation isn’t available."), {
                     type: "danger",
                 });
             if (targetThread) {
@@ -484,10 +510,10 @@ export class Store extends BaseStore {
                 return true;
             }
         } else if (
-            this.env.services.ui.isSmall &&
+            this.ui.isSmall() &&
             ev.target.closest(".o-mail-ChatWindow") &&
             link.href &&
-            !link.href.startsWith("#")
+            (model || !link.getAttribute("href").startsWith("#"))
         ) {
             let url;
             try {
@@ -506,7 +532,7 @@ export class Store extends BaseStore {
     setup() {
         super.setup();
         this._fetchStoreDataDebounced = debounce(
-            this._fetchStoreDataDebounced,
+            this._flushFetchStoreData,
             Store.FETCH_DATA_DEBOUNCE_DELAY
         );
     }
@@ -528,7 +554,7 @@ export class Store extends BaseStore {
         if (userId) {
             const user = await this["res.users"].getOrFetch(userId, ["partner_id"]);
             if (!user?.partner_id) {
-                this.env.services.notification.add(_t("You can only chat with existing users."), {
+                this.notification.add(_t("You can only chat with existing users."), {
                     type: "warning",
                 });
                 return;
@@ -537,7 +563,7 @@ export class Store extends BaseStore {
         } else if (partnerId) {
             partner = await this["res.partner"].getOrFetch(partnerId, ["main_user_id"]);
             if (!partner?.main_user_id) {
-                this.env.services.notification.add(
+                this.notification.add(
                     _t("You can only chat with partners that have a dedicated user."),
                     { type: "info" }
                 );
@@ -552,7 +578,7 @@ export class Store extends BaseStore {
             chat = await this.joinChat(partner.id);
         }
         if (!chat) {
-            this.env.services.notification.add(
+            this.notification.add(
                 _t("An unexpected error occurred during the creation of the chat."),
                 { type: "warning" }
             );
@@ -590,6 +616,18 @@ export class Store extends BaseStore {
         }
     }
 
+    /**
+     * Texts that mention the given partner in a message posted on the given thread.
+     *
+     * @param {import("models").ResPartner} partner
+     * @param {import("models").Thread} [thread]
+     */
+    getPartnerMentionTexts(partner, thread) {
+        const name = getPartnerMentionName(partner, thread);
+        const email = partner.displayEmail;
+        return [name && `@${name}`, email && `@${email}`].filter(Boolean);
+    }
+
     getMentionsFromText(body, { mentionedPartners = [], mentionedRoles = [], thread } = {}) {
         const validMentions = {};
         const segments = isMarkup(body)
@@ -599,10 +637,7 @@ export class Store extends BaseStore {
               )
             : [body];
         // Longest mention text first, so e.g. "@John" inside "@John Doe" isn't kept.
-        const mentionTexts = (partner) => {
-            const name = thread?.getPersonaName(partner) ?? partner.displayName;
-            return [name && `@${name}`, partner.email && `@${partner.email}`].filter(Boolean);
-        };
+        const mentionTexts = (partner) => this.getPartnerMentionTexts(partner, thread);
         const remaining = [...segments];
         const kept = new Set(
             [...mentionedPartners]
@@ -672,11 +707,11 @@ export class Store extends BaseStore {
                 if (!isCcEnabled && recipient.recipient_type === "cc") {
                     continue;
                 }
-                if (recipient.persona) {
+                if (recipient.partner_id) {
                     if (recipient.recipient_type === "cc") {
-                        postData.partner_cc_ids.push(recipient.persona.id);
+                        postData.partner_cc_ids.push(recipient.partner_id);
                     } else {
-                        postData.partner_ids.push(recipient.persona.id);
+                        postData.partner_ids.push(recipient.partner_id);
                     }
                 } else {
                     if (recipient.recipient_type === "cc") {
@@ -725,12 +760,6 @@ export class Store extends BaseStore {
             params.canned_response_ids = cannedResponseIds;
         }
         return params;
-    }
-
-    notifySendFromMailbox(recordName) {
-        this.env.services.notification.add(_t('Message posted on "%s"', recordName), {
-            type: "info",
-        });
     }
 
     /**
@@ -820,7 +849,7 @@ export class Store extends BaseStore {
      * @param {string|undefined} search_filter
      */
     async searchMessagesInThread(searchTerm, thread, before, search_filter) {
-        const { count, messages } = await this.fetchStoreData(
+        const { messages } = await this.fetchStoreData(
             thread.getFetchRoute(),
             {
                 ...thread.getFetchParams(),
@@ -828,15 +857,60 @@ export class Store extends BaseStore {
                     search_filter,
                     search_term: searchTerm,
                     before,
+                    // one extra message to know whether there are more results
+                    limit: this.FETCH_LIMIT + 1,
                 },
             },
             { requestData: true }
         );
         return {
-            count,
-            loadMore: messages.length === this.FETCH_LIMIT,
-            messages,
+            loadMore: messages.length > this.FETCH_LIMIT,
+            messages: messages.slice(0, this.FETCH_LIMIT),
         };
+    }
+
+    /**
+     * @param {Array<import("models").ResPartner|SpecialMention>} partners
+     * @param {string} [searchTerm]
+     * @param {import("models").Thread} [thread]
+     */
+    sortPartnerSuggestions(partners, searchTerm = "", thread = undefined) {
+        const cleanedSearchTerm = normalize(searchTerm);
+        const compareFunctions = partnerCompareRegistry.getAll();
+        const context = this.sortPartnerSuggestionsContext(thread);
+        return partners.sort((p1, p2) => {
+            if (p1.isSpecial || p2.isSpecial) {
+                return 0;
+            }
+            for (const fn of compareFunctions) {
+                const result = fn(p1, p2, {
+                    store: this,
+                    searchTerm: cleanedSearchTerm,
+                    thread,
+                    context,
+                });
+                if (result !== undefined) {
+                    return result;
+                }
+            }
+            return 0;
+        });
+    }
+
+    /** @param {import("models").Thread} [thread] the thread from which the suggestions are triggered */
+    sortPartnerSuggestionsContext(thread) {
+        const followerPartnerIds = new Set(
+            [...(thread?.followers ?? []), thread?.selfFollower]
+                .filter((follower) => follower?.partner_id)
+                .map((follower) => follower.partner_id.id)
+        );
+        const latestMessageIdByAuthorId = new Map();
+        for (const { author_id, id } of thread?.messages || []) {
+            if (author_id && !latestMessageIdByAuthorId.has(author_id.id)) {
+                latestMessageIdByAuthorId.set(author_id.id, id);
+            }
+        }
+        return { followerPartnerIds, latestMessageIdByAuthorId };
     }
 }
 Store.register();
@@ -862,10 +936,21 @@ export class StorePlugin extends Plugin {
     /** @private */
     env = useEnv();
     debugMode = usePlugin(DebugModePlugin);
+    popover = usePlugin(PopoverPlugin);
+    ui = usePlugin(UIPlugin);
+    notification = usePlugin(NotificationPlugin);
+    orm = usePlugin(ORM);
+    soundEffects = usePlugin(SoundEffectsPlugin);
+    imStatus = usePlugin(ImStatusPlugin);
 
     setup() {
         /** @type {import("models").Store} */
         this.store = makeStore(this.env);
+        this.store.ui = this.ui;
+        this.store.notification = this.notification;
+        this.store.orm = this.orm;
+        this.store.soundEffects = this.soundEffects;
+        this.store.imStatus = this.imStatus;
         this.store.insert(session.storeData);
         /**
          * Add a default for `self` because in livechat there could be no user and no guest yet
@@ -875,6 +960,7 @@ export class StorePlugin extends Plugin {
          */
         this.store.self_guest ??= { id: -1 };
         this.store.debugMode = this.debugMode;
+        this.store.popover = this.popover;
         this.store.onStarted();
     }
 }
@@ -888,7 +974,7 @@ services.add(StorePlugin);
  * -----------------------------------------------------------------------------
  */
 export const storeService = {
-    dependencies: ["bus_service", "im_status", "ui", "popover", "discuss.upgrade"],
+    dependencies: ["bus_service", "discuss.upgrade"],
     /**
      * @returns {import("models").Store}
      */

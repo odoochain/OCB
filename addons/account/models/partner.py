@@ -308,7 +308,7 @@ class AccountFiscalPosition(models.Model):
         }
 
     def action_create_foreign_taxes(self):
-        if not (self.env.is_admin() or self.env.user.has_group('account.group_account_manager')):
+        if not (self.env.su or self.env.user._is_admin() or self.env.user.has_group('account.group_account_manager')):
             raise AccessError(_("Only Accounting managers can create foreign taxes."))
         self.ensure_one()
         template_code = self.env['account.chart.template']._guess_chart_template(self.country_id)
@@ -350,12 +350,6 @@ class ResPartner(models.Model):
     fiscal_country_group_codes = fields.Json(compute='_compute_fiscal_country_group_codes')
     partner_vat_placeholder = fields.Char(compute='_compute_partner_vat_placeholder')
     duplicate_bank_partner_ids = fields.Many2many('res.partner', compute='_compute_duplicate_bank_partner_ids')
-    qr_code_method = fields.Selection(
-        selection=lambda self: self.env['res.partner.bank'].get_available_qr_methods_in_sequence(),
-        string="Payment QR-code",
-        company_dependent=True,
-        copy=False,
-    )
 
     @api.depends('company_id', 'country_code')
     @api.depends_context('allowed_company_ids')
@@ -475,7 +469,12 @@ class ResPartner(models.Model):
         """Compute the total amount invoiced to the partner. Multiple currencies may have been linked to the invoices, then it
         is important to define a unique currency to compute the total amount otherwise this one is meaningless. This currency
         is either the one of the partner's company if they have one or the currency of the environment's company."""
+        self.total_invoiced = 0.0
         if self.ids:
+            all_partners = self.with_context(active_test=False).search_fetch(
+                [('id', 'child_of', self.ids)],
+                ['parent_id'],
+            )
             query_res = self.env.execute_query(SQL(
                 """SELECT move.partner_id, SUM(move.amount_total_signed * COALESCE(currency_rate.rate, 1))
                      FROM account_move move
@@ -499,16 +498,17 @@ class ResPartner(models.Model):
                       AND move.partner_id IN %(partner_ids)s
                       AND move.move_type IN ('out_invoice', 'out_refund')
                     GROUP BY move.partner_id""",
-                partner_ids=tuple(self.ids),
+                partner_ids=tuple(all_partners.ids),
                 company_ids=tuple(self.env.companies.ids),
                 default_company_id=self.env.company.id,
             ))
-            data_map = dict(query_res)
-        else:
-            data_map = {}
-
-        for partner in self:
-            partner.total_invoiced = data_map.get(partner.id, 0.0)
+            all_partners_by_id = {partner.id: partner for partner in all_partners}
+            for partner_id, total in query_res:
+                partner = all_partners_by_id[partner_id]
+                while partner:
+                    if partner in self:
+                        partner.total_invoiced += total
+                    partner = partner.parent_id
 
     @api.depends('credit')
     def _compute_days_sales_outstanding(self):
@@ -581,13 +581,13 @@ class ResPartner(models.Model):
     property_account_payable_id = fields.Many2one('account.account', company_dependent=True,
         check_company=True,
         string="Account Payable",
-        domain="[('account_type', '=', 'liability_payable')]",
+        ui_domain="[('account_type', '=', 'liability_payable')]",
         ondelete='restrict')
     property_account_payable_active = fields.Boolean(related='property_account_payable_id.active', string="Account Payable Active")
     property_account_receivable_id = fields.Many2one('account.account', company_dependent=True,
         check_company=True,
         string="Account Receivable",
-        domain="[('account_type', '=', 'asset_receivable')]",
+        ui_domain="[('account_type', '=', 'asset_receivable')]",
         ondelete='restrict')
     property_account_receivable_active = fields.Boolean(related='property_account_receivable_id.active', string="Account Receivable Active")
     property_account_position_id = fields.Many2one('account.fiscal.position', company_dependent=True,
@@ -638,7 +638,7 @@ class ResPartner(models.Model):
     invoice_template_pdf_report_id = fields.Many2one(
         string="Invoice report",
         comodel_name='ir.actions.report',
-        domain="[('id', 'in', available_invoice_template_pdf_report_ids)]",
+        ui_domain="[('id', 'in', available_invoice_template_pdf_report_ids)]",
         readonly=False,
         store=True,
     )
@@ -688,6 +688,7 @@ class ResPartner(models.Model):
         for partner in self:
             partner.bank_account_count = mapped_data.get(partner.id, 0)
 
+    @api.depends_context('allowed_company_ids')
     def _compute_supplier_invoice_count(self):
         # retrieve all children partners and prefetch 'parent_id' on them
         all_partners = self.with_context(active_test=False).search_fetch(
@@ -696,7 +697,7 @@ class ResPartner(models.Model):
         )
         supplier_invoice_groups = self.env['account.move']._read_group(
             domain=[('partner_id', 'in', all_partners.ids),
-                    *self.env['account.move']._check_company_domain(self.env.company),
+                    *self.env['account.move']._check_company_domain(self.env.companies),
                     ('move_type', 'in', ('in_invoice', 'in_refund'))],
             groupby=['partner_id'], aggregates=['__count']
         )
@@ -809,6 +810,24 @@ class ResPartner(models.Model):
             [('partner_id', 'child_of', self.commercial_partner_id.id)]
         )
 
+    def _check_billing_address(self, **kwargs):
+        _optional, mandatory = self._get_portal_additional_identifiers(self.country_id, **kwargs)
+        return super()._check_billing_address(**kwargs) and all(
+            self._get_additional_identifier(key)
+            for key in mandatory
+            if not (self.vat and self._is_individual_identifier(key))
+        )
+
+    @api.model
+    def _get_portal_additional_identifiers(self, country_sudo, **_kwargs):  # noqa: ARG002
+        """Return the `additional_identifiers` keys of the portal and checkout address forms.
+
+        :param res.country country_sudo: The country of the address.
+        :return: The optional keys and the mandatory keys, a mandatory key always being shown.
+        :rtype: tuple[set, set]
+        """
+        return set(), set()
+
     @api.constrains('additional_identifiers', 'vat')
     def _check_identifier_combination(self):
         """A partner cannot combine an individual identifier (citizen number) with a company
@@ -851,6 +870,15 @@ class ResPartner(models.Model):
                 # Update the commercial partner on account.move that were *entirely* dedicated to that partner (exclude moves shared between partners, e.g misc entries or batch bank payments)
                 move_lines.move_id.filtered(lambda m: m.partner_id == partner).with_context(bypass_lock_check=BYPASS_LOCK_CHECK).commercial_partner_id = partner.commercial_partner_id
                 partner._message_log(body=_("The commercial partner has been updated for all related accounting entries."))
+
+        if 'lang' in vals:
+            Move = self.env['account.move']
+            draft_invoices = Move.sudo().search([
+                ('partner_id', 'in', self.ids),
+                ('state', '=', 'draft'),
+                ('move_type', 'in', Move.get_sale_types(include_receipts=True)),
+            ])
+            self.env.add_to_compute(Move._fields['narration'], draft_invoices)
         return res
 
     @api.model_create_multi
@@ -947,14 +975,17 @@ class ResPartner(models.Model):
     @api.model
     def _import_retrieve_customer_from_vat(self, customer_values):
         vat = customer_values.get('vat')
-        if not vat:
+        if not self.new({'vat': vat}).has_vat:
             return
 
         # Sometimes, the vat is specified with some whitespaces or dots.
         normalized_vat = vat.replace(' ', '').replace('.', '')
         country_prefix = re.match('^[a-zA-Z]{2}|^', vat).group()
 
-        criteria = [{'domain': [('vat', 'in', (normalized_vat, vat))]}]
+        criteria = []
+        if country_code := customer_values.get('country_code'):
+            criteria.append({'domain': [('vat', 'in', (normalized_vat, vat)), ('country_id.code', '=', country_code.upper())]})
+        criteria.append({'domain': [('vat', 'in', (normalized_vat, vat))]})
         extra_vat_values = self._get_country_specific_vat_variants(normalized_vat, country_prefix)
         if extra_vat_values:
             criteria.append({'domain': [('vat', 'in', extra_vat_values)]})

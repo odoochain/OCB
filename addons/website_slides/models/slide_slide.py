@@ -41,6 +41,7 @@ class SlideSlide(models.Model):
     }
     _order = 'sequence asc, is_category asc, id asc'
     _partner_unfollow_enabled = True
+    _add_seo_rels = True
 
     YOUTUBE_VIDEO_ID_REGEX = r'^(?:(?:https?:)?//)?(?:www\.|m\.)?(?:youtu\.be/|youtube(-nocookie)?\.com/(?:embed/|v/|shorts/|live/|watch\?v=|watch\?.+&v=))((?:\w|-){11})\S*$'
     GOOGLE_DRIVE_DOCUMENT_ID_REGEX = r'(^https:\/\/docs.google.com|^https:\/\/drive.google.com).*\/d\/([^\/]*)'
@@ -128,7 +129,7 @@ class SlideSlide(models.Model):
         ('google_drive_video', 'Google Drive Video'),
         ('vimeo_video', 'Vimeo Video')],
         string="Slide Type", compute='_compute_slide_type', store=True, readonly=False,
-        help="Subtype of the slide category, allows more precision on the actual file type / source type.")
+        help="Subtype of the slide category, allowing more precision on the specific file type or source type.")
     document_google_url = fields.Char('Document Link', related='url', readonly=False,
         help="Link of the document (we currently only support Google Drive as source)")
     document_binary_content = fields.Binary('PDF Content', related='binary_content', readonly=False) # Used to filter file input to PDF only
@@ -544,13 +545,14 @@ class SlideSlide(models.Model):
         self.ensure_one()
         website = self.env.website or self.env['website'].browse(self.env.context.get('host_id'))
         base_url = website.get_base_url()
-        slide_url = self.website_absolute_url
+        slide_url = self._get_localized_absolute_url()
+        course_url = self.channel_id._get_localized_absolute_url()
         vals = {
             '@type': 'LearningResource',
             '@id': f'{slide_url}/#learningresource',
             'name': self.name,
             'url': slide_url,
-            'isPartOf': {'@id': f'{self.channel_id.website_absolute_url}/#course'},
+            'isPartOf': {'@id': f'{course_url}/#course'},
         }
         if learning_type := {
             'infographic': 'Image',
@@ -772,6 +774,13 @@ class SlideSlide(models.Model):
         return embed_entry
 
     def _post_publication(self):
+        if self.env.context.get('install_demo'):
+            # Publishing in demo comes with its own set of issues
+            # Notably the "website_share_url" being incorrect and pointing to "localhost" on runbot
+            # This template is meant to notify existing course members when content is added and is
+            # not supposed to be ran in a big loop during demo data setup anyway -> disable it
+            return True
+
         for slide in self.filtered(lambda slide: slide.website_published and slide.channel_id.publish_template_id):
             publish_template = slide.channel_id.publish_template_id
             html_body = publish_template.with_context(base_url=slide.get_base_url())._render_field('body_html', slide.ids)[slide.id]
@@ -847,6 +856,14 @@ class SlideSlide(models.Model):
             new_slide.write({
                 'slide_partner_ids': [(0, 0, {'vote': new_vote, 'partner_id': self.env.user.partner_id.id})]
             })
+
+    def get_image_1024_src(self):
+        attachment = self.env["ir.attachment"].search([
+            ("res_model", "=", self._name),
+            ("res_id", "=", self.id),
+            ("res_field", "=", "image_1024"),
+        ], limit=1)
+        return attachment and ("%s?access_token=%s" % (attachment.image_src, attachment.generate_access_token()[0]))
 
     def action_set_viewed(self, quiz_attempts_inc=False):
         if any(not slide.channel_id.is_member for slide in self):

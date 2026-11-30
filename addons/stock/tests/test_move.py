@@ -3,6 +3,7 @@
 
 from dateutil.relativedelta import relativedelta
 from freezegun import freeze_time
+from json import loads
 
 from odoo import Command, fields
 from odoo.exceptions import UserError
@@ -1179,7 +1180,8 @@ class TestStockMove(TestStockCommon):
         self.shelf_2.storage_category_id = storage_category
         self.env['stock.quant']._update_available_quantity(self.productA, self.shelf_1, 1.0)
 
-        # putaway from stock to child location with storage_category
+        # putaway from stock to child location with storage_category with the parent having the same storage_category
+        # the parent shouldn't be included in the search since we select a sublocation strategy
         putaway = self.env['stock.putaway.rule'].create({
             'product_id': self.productA.id,
             'location_in_id': self.stock_location.id,
@@ -1189,6 +1191,7 @@ class TestStockMove(TestStockCommon):
         })
         self.stock_location.write({
             'putaway_rule_ids': [(4, putaway.id, 0)],
+            'storage_category_id': storage_category.id,
         })
 
         move1 = self.env['stock.move'].create({
@@ -6957,6 +6960,47 @@ class TestStockMove(TestStockCommon):
         Form.from_action(self.env, scrap.action_scrap()).save().action_cancel()
         self.assertFalse(scrap.exists(), "The scrap move should have been deleted after discarding the warning.")
 
+    def test_delivery_slip_quantity_aggregation_across_move_lines(self):
+        """ A receipt for a fractional quantity that is over-received in two operations should
+        report the expected and received quantities on a single line, both in the product's unit
+        and in the vendor's packaging unit.
+        """
+        pack_of_6 = self.env.ref('uom.product_uom_pack_6')
+        receipt = self.env['stock.picking'].create({
+            'location_id': self.supplier_location.id,
+            'location_dest_id': self.stock_location.id,
+            'picking_type_id': self.picking_type_in.id,
+            'move_ids': [Command.create({
+                'product_id': self.productA.id,
+                'uom_id': self.uom_unit.id,
+                'product_uom_qty': 11.1,
+            })],
+        })
+        receipt.move_ids.packaging_uom_id = pack_of_6
+        receipt.action_confirm()
+        # Receiving more than expected adds a second move line for the excess.
+        receipt.move_ids.quantity = 13.9
+        self.assertEqual(len(receipt.move_ids.move_line_ids), 2)
+        receipt.move_ids.picked = True
+        receipt.button_validate()
+
+        aggregated_lines = receipt.move_line_ids._get_aggregated_product_quantities()
+        self.assertEqual(len(aggregated_lines), 1)
+        aggregate_val = next(iter(aggregated_lines.values()))
+        self.assertDictEqual({
+            'name': aggregate_val['name'],
+            'qty_ordered': aggregate_val['qty_ordered'],
+            'quantity': aggregate_val['quantity'],
+            'packaging_qty_ordered': aggregate_val['packaging_qty_ordered'],
+            'packaging_quantity': aggregate_val['packaging_quantity'],
+        }, {
+            'name': self.productA.name,
+            'qty_ordered': 11.1,
+            'quantity': 13.9,
+            'packaging_qty_ordered': 1.85,
+            'packaging_quantity': 2.32,
+        })
+
     def test_modifying_lots_id_in_outgoing_picking(self):
         """ Ensure that after setting the quantity of the move to zero, manually add serial
         number will not add unexpected serial number to the lots_id field and cause a mismatch
@@ -7060,3 +7104,28 @@ class TestStockMove(TestStockCommon):
         } for product in (self.productA, self.product_lot)])
         self.assertTrue(untracked_move.show_quant)
         self.assertFalse(tracked_move.show_quant)
+
+    def test_multicompany_orderpoint_horizon_and_deadline(self):
+        """Test that the orderpoint's company determines the receipt deadline
+        and horizon days displayed in replenishment information."""
+        company_b = self.env['res.company'].sudo().create({'name': 'company B', 'horizon_days': 30})
+        product = self.env['product.product'].create({
+            'name': 'Test Storable Product',
+            'is_storable': True,
+            'company_id': self.env.company.id,
+        })
+        orderpoint = self.env['stock.warehouse.orderpoint'].create({
+            'product_id': product.id,
+            'company_id': self.env.company.id,
+            'product_min_qty': 5,
+            'product_max_qty': 10,
+        })
+        repl_info_action = orderpoint.action_stock_replenishment_info()
+        repl_info = self.env[repl_info_action['res_model']].browse(repl_info_action['res_id'])
+        for company in (company_b, self.env.company):
+            orderpoint.with_company(company).action_replenish()
+            receipt = self.env['stock.picking'].search([('origin', '=', orderpoint.name), ('state', '!=', 'cancel')])
+            self.assertEqual(receipt.date_deadline.date(), orderpoint.deadline_date)
+            receipt.action_cancel()
+            lead_days_description = loads(repl_info.with_company(company).json_lead_days)['lead_days_description']
+            self.assertIn(f"{orderpoint.company_id.horizon_days:g}", lead_days_description[0][1])
