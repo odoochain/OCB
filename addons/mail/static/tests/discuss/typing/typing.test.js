@@ -1,24 +1,33 @@
 import {
+    actionPanel,
     click,
-    contains,
+    contains as mailContains,
     defineMailModels,
-    insertText,
+    hover,
     onRpcBefore,
     openDiscuss,
     openMessagingMenu,
+    setupChatHub,
     start,
     startServer,
 } from "@mail/../tests/mail_test_helpers";
-import { htmlInsertText } from "@mail/../tests/mail_test_helpers_html";
-import { animationFrame, describe, expect, test } from "@odoo/hoot";
+import { animationFrame, describe, expect, test, waitFor, waitForNone } from "@odoo/hoot";
+import { queryOne } from "@odoo/hoot-dom";
 import { advanceTime, mockDate } from "@odoo/hoot-mock";
-import { Command, getService, serverState, withUser } from "@web/../tests/web_test_helpers";
+import {
+    Command,
+    contains,
+    getService,
+    serverState,
+    withUser,
+} from "@web/../tests/web_test_helpers";
 import { patch } from "@web/core/utils/patch";
 
 import { Store } from "@mail/core/common/store_plugin";
 import { LONG_TYPING, SHORT_TYPING } from "@mail/discuss/typing/common/composer_patch";
 import { rpc } from "@web/core/network/rpc";
 import { ChannelMember } from "@mail/discuss/core/common/channel_member_model";
+import { insertTextInComposer } from "../../mail_test_helpers_composer";
 
 describe.current.tags("desktop");
 defineMailModels();
@@ -36,16 +45,15 @@ test('[text composer] receive other member typing status "is typing"', async () 
     });
     await start();
     await openDiscuss(channelId);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
-    // simulate receive typing notification from demo
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
 });
 
 test.tags("html composer");
@@ -61,18 +69,17 @@ test('receive other member typing status "is typing"', async () => {
         ],
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
 });
 
 test('[text composer] receive other member typing status "is typing" then "no longer is typing"', async () => {
@@ -88,8 +95,8 @@ test('[text composer] receive other member typing status "is typing" then "no lo
     });
     await start();
     await openDiscuss(channelId);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     // simulate receive typing notification from demo "is typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -97,7 +104,7 @@ test('[text composer] receive other member typing status "is typing" then "no lo
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     // simulate receive typing notification from demo "is no longer typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -105,8 +112,8 @@ test('[text composer] receive other member typing status "is typing" then "no lo
             is_typing: false,
         })
     );
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
 });
 
 test.tags("html composer");
@@ -122,26 +129,25 @@ test('receive other member typing status "is typing" then "no longer is typing"'
         ],
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: false,
         })
     );
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
 });
 
 test('[text composer] assume other member typing status becomes "no longer is typing" after long without any updated typing status', async () => {
@@ -158,8 +164,8 @@ test('[text composer] assume other member typing status becomes "no longer is ty
     await start();
     await openDiscuss(channelId);
     await advanceTime(Store.FETCH_DATA_DEBOUNCE_DELAY);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     // simulate receive typing notification from demo "is typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -167,9 +173,9 @@ test('[text composer] assume other member typing status becomes "no longer is ty
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     await advanceTime(Store.OTHER_LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
 });
 
 test.tags("html composer");
@@ -185,21 +191,20 @@ test('assume other member typing status becomes "no longer is typing" after long
         ],
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
     await advanceTime(Store.FETCH_DATA_DEBOUNCE_DELAY);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     await advanceTime(Store.OTHER_LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
 });
 
 test('"is typing" timeout should work even when 2 notify_typing happen at the exact same time', async () => {
@@ -229,9 +234,9 @@ test('"is typing" timeout should work even when 2 notify_typing happen at the ex
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing", { text: "Demo is typing..." });
+    await mailContains(".o-discuss-Typing", { text: "Demo is typing..." });
     await advanceTime(Store.OTHER_LONG_TYPING);
-    await contains(".o-discuss-Typing", { count: 0, text: "Demo is typing..." });
+    await mailContains(".o-discuss-Typing", { count: 0, text: "Demo is typing..." });
 });
 
 test('[text composer] other member typing status "is typing" refreshes of assuming no longer typing', async () => {
@@ -257,8 +262,8 @@ test('[text composer] other member typing status "is typing" refreshes of assumi
     await start();
     await openDiscuss(channelId);
     await advanceTime(Store.FETCH_DATA_DEBOUNCE_DELAY);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     // simulate receive typing notification from demo "is typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -267,10 +272,10 @@ test('[text composer] other member typing status "is typing" refreshes of assumi
         })
     );
     await expect.waitForSteps(["notify_typing", "register_typing_timeout"]);
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     // simulate receive typing notification from demo "is typing" again after long time.
     await advanceTime(LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     await withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
@@ -283,9 +288,9 @@ test('[text composer] other member typing status "is typing" refreshes of assumi
         "register_typing_timeout",
     ]);
     await advanceTime(LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     await advanceTime(Store.OTHER_LONG_TYPING - LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
 });
 
 test.tags("html composer");
@@ -310,12 +315,11 @@ test('other member typing status "is typing" refreshes of assuming no longer typ
         expect.step("notify_typing");
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
     await advanceTime(Store.FETCH_DATA_DEBOUNCE_DELAY);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
@@ -323,9 +327,9 @@ test('other member typing status "is typing" refreshes of assuming no longer typ
         })
     );
     await expect.waitForSteps(["notify_typing", "register_typing_timeout"]);
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     await advanceTime(LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     await withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
@@ -338,9 +342,9 @@ test('other member typing status "is typing" refreshes of assuming no longer typ
         "register_typing_timeout",
     ]);
     await advanceTime(LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')");
+    await waitFor(".o-discuss-Typing:text('Demo is typing...'):count(1)");
     await advanceTime(Store.OTHER_LONG_TYPING - LONG_TYPING);
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
 });
 
 test('[text composer] receive several other members typing status "is typing"', async () => {
@@ -366,8 +370,8 @@ test('[text composer] receive several other members typing status "is typing"', 
     });
     await start();
     await openDiscuss(channelId);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     // simulate receive typing notification from other 10 (is typing)
     withUser(userId_1, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -375,7 +379,7 @@ test('[text composer] receive several other members typing status "is typing"', 
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 10 is typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 10 is typing...'):count(1)");
     // simulate receive typing notification from other 11 (is typing)
     withUser(userId_2, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -383,7 +387,7 @@ test('[text composer] receive several other members typing status "is typing"', 
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 10 and Other 11 are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 10 and Other 11 are typing...'):count(1)");
     // simulate receive typing notification from other 12 (is typing)
     withUser(userId_3, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -391,7 +395,7 @@ test('[text composer] receive several other members typing status "is typing"', 
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 10, Other 11 and more are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 10, Other 11 and more are typing...'):count(1)");
     // simulate receive typing notification from other 10 (no longer is typing)
     withUser(userId_1, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -399,7 +403,7 @@ test('[text composer] receive several other members typing status "is typing"', 
             is_typing: false,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 11 and Other 12 are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 11 and Other 12 are typing...'):count(1)");
     // simulate receive typing notification from other 10 (is typing again)
     withUser(userId_1, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -407,7 +411,7 @@ test('[text composer] receive several other members typing status "is typing"', 
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 11, Other 12 and more are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 11, Other 12 and more are typing...'):count(1)");
 });
 
 test.tags("html composer");
@@ -433,46 +437,45 @@ test('receive several other members typing status "is typing"', async () => {
         ],
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     withUser(userId_1, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 10 is typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 10 is typing...'):count(1)");
     withUser(userId_2, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 10 and Other 11 are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 10 and Other 11 are typing...'):count(1)");
     withUser(userId_3, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 10, Other 11 and more are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 10, Other 11 and more are typing...'):count(1)");
     withUser(userId_1, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: false,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 11 and Other 12 are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 11 and Other 12 are typing...'):count(1)");
     withUser(userId_1, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing:text('Other 11, Other 12 and more are typing...')");
+    await waitFor(".o-discuss-Typing:text('Other 11, Other 12 and more are typing...'):count(1)");
 });
 
 test("[text composer] current partner notify is typing to other thread members", async () => {
@@ -486,7 +489,7 @@ test("[text composer] current partner notify is typing to other thread members",
     });
     await start();
     await openDiscuss(channelId);
-    await insertText(".o-mail-Composer-input", "a");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
     testEnded = true;
 });
@@ -502,15 +505,10 @@ test("current partner notify is typing to other thread members", async () => {
         }
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "a");
+    await waitFor(".o-mail-Composer-html:count(1)");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
     testEnded = true;
 });
@@ -527,12 +525,12 @@ test("[text composer] current partner notify is typing again to other members fo
     await start();
     await openDiscuss(channelId);
     await advanceTime(Store.FETCH_DATA_DEBOUNCE_DELAY);
-    await insertText(".o-mail-Composer-input", "a");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
     // simulate current partner typing a character for a long time.
     const elapseTickTime = SHORT_TYPING / 2;
     for (let i = 0; i <= LONG_TYPING / elapseTickTime; i++) {
-        await insertText(".o-mail-Composer-input", "a");
+        await insertTextInComposer(".o-mail-Composer", "a");
         await advanceTime(elapseTickTime);
     }
     await expect.waitForSteps(["notify_typing:true"]);
@@ -550,20 +548,15 @@ test("current partner notify is typing again to other members for long continuou
         }
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-html.odoo-editor-editable");
+    await waitFor(".o-mail-Composer-html.odoo-editor-editable:count(1)");
     await advanceTime(Store.FETCH_DATA_DEBOUNCE_DELAY);
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "a");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
     const elapseTickTime = SHORT_TYPING / 2;
     for (let i = 0; i <= LONG_TYPING / elapseTickTime; i++) {
-        await htmlInsertText(editor, "a");
+        await insertTextInComposer(".o-mail-Composer", "a");
         await advanceTime(elapseTickTime);
     }
     await expect.waitForSteps(["notify_typing:true"]);
@@ -579,7 +572,7 @@ test("[text composer] current partner notify no longer is typing to thread membe
     await start();
     await openDiscuss(channelId);
     await advanceTime(Store.FETCH_DATA_DEBOUNCE_DELAY);
-    await insertText(".o-mail-Composer-input", "a");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
     await advanceTime(SHORT_TYPING);
     await expect.waitForSteps(["notify_typing:false"]);
@@ -593,15 +586,10 @@ test("current partner notify no longer is typing to thread members after 5 secon
         expect.step(`notify_typing:${args.is_typing}`)
     );
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "a");
+    await waitFor(".o-mail-Composer-html:count(1)");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
     await advanceTime(SHORT_TYPING);
     await expect.waitForSteps(["notify_typing:false"]);
@@ -618,10 +606,10 @@ test("[text composer] current partner is typing should not translate on textual 
     });
     await start();
     await openDiscuss(channelId);
-    await insertText(".o-mail-Composer-input", "a");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     testEnded = true;
 });
 
@@ -636,18 +624,13 @@ test("current partner is typing should not translate on textual typing status", 
         }
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "a");
+    await waitFor(".o-mail-Composer-html:count(1)");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
-    await contains(".o-discuss-Typing");
-    await contains(".o-discuss-Typing:text('Demo is typing...')", { count: 0 });
+    await waitFor(".o-discuss-Typing:count(1)");
+    await waitForNone(".o-discuss-Typing:text('Demo is typing...')");
     testEnded = true;
 });
 
@@ -664,7 +647,9 @@ test("[text composer] chat: correspondent is typing", async () => {
     });
     await start();
     await openDiscuss();
-    await contains(".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success");
+    await waitFor(
+        ".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success:count(1)"
+    );
     // simulate receive typing notification from demo "is typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -672,7 +657,7 @@ test("[text composer] chat: correspondent is typing", async () => {
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing-icon[title='Demo is typing...']");
+    await waitFor(".o-discuss-Typing-icon[title='Demo is typing...']:count(1)");
     // simulate receive typing notification from demo "no longer is typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -680,7 +665,9 @@ test("[text composer] chat: correspondent is typing", async () => {
             is_typing: false,
         })
     );
-    await contains(".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success");
+    await waitFor(
+        ".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success:count(1)"
+    );
 });
 
 test("Do not show typing indicator when channel is muted", async () => {
@@ -725,7 +712,7 @@ test("Do not show typing indicator when channel is muted", async () => {
     ]);
     await start();
     await openDiscuss(channelId1);
-    await contains(".o-mail-Message", { count: 2 });
+    await waitFor(".o-mail-Message:count(2)");
     await rpc("/discuss/settings/mute", { minutes: -1, channel_id: channelId2 });
     withUser(userId2, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -739,12 +726,11 @@ test("Do not show typing indicator when channel is muted", async () => {
             is_typing: true,
         })
     );
-    await contains(
-        ".o-mail-MessagingMenuItem:has(:text('Demo')) .o-discuss-Typing-icon[title='Demo is typing...']"
+    await waitFor(
+        ".o-mail-MessagingMenuItem:has(:text('Demo')) .o-discuss-Typing-icon[title='Demo is typing...']:count(1)"
     );
-    await contains(
-        ".o-mail-MessagingMenuItem:has(:text('Demo2')) .o-discuss-Typing-icon[title='Demo is typing...']",
-        { count: 0 }
+    await waitForNone(
+        ".o-mail-MessagingMenuItem:has(:text('Demo2')) .o-discuss-Typing-icon[title='Demo is typing...']"
     );
 });
 
@@ -761,24 +747,76 @@ test("chat: correspondent is typing", async () => {
         channel_type: "chat",
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss();
-    await contains(".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success");
+    await waitFor(
+        ".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success:count(1)"
+    );
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains(".o-discuss-Typing-icon[title='Demo is typing...']");
+    await waitFor(".o-discuss-Typing-icon[title='Demo is typing...']:count(1)");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: false,
         })
     );
-    await contains(".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success");
+    await waitFor(
+        ".o-mail-MessagingMenuItem .o-mail-ThreadIcon[data-icon='circle'].text-success:count(1)"
+    );
+});
+
+test("chat bubble avatar cutout fits the typing indicator", async () => {
+    const pyEnv = await startServer();
+    const userId = pyEnv["res.users"].create({ name: "Demo", im_status: "online" });
+    const partnerId = pyEnv["res.partner"].create({ name: "Demo", user_ids: [userId] });
+    const channelId = pyEnv["discuss.channel"].create({
+        channel_member_ids: [
+            Command.create({ partner_id: serverState.partnerId }),
+            Command.create({ partner_id: partnerId }),
+        ],
+        channel_type: "chat",
+    });
+    setupChatHub({ folded: [channelId] });
+    await start();
+    // IM status has a glyph cutout
+    await waitFor(".o-mail-ChatBubble .o-mail-DiscussAvatar mask use[transform]");
+    withUser(userId, () =>
+        rpc("/discuss/channel/notify_typing", {
+            channel_id: channelId,
+            is_typing: true,
+        })
+    );
+    // typing indicator has no glyph: rect cutout, fitted once the indicator is laid out
+    const hole = await waitFor(
+        ".o-mail-ChatBubble .o-mail-DiscussAvatar mask rect[fill=black][width]"
+    );
+    const avatar = queryOne(".o-mail-ChatBubble .o-mail-DiscussAvatar");
+    const icon = queryOne(".o-discuss-Typing-icon[title='Demo is typing...']", { root: avatar });
+    const avatarRect = avatar.getBoundingClientRect();
+    const iconRect = icon.getBoundingClientRect();
+    // mask is in CSS pixels of the avatar
+    const ratio = avatarRect.width / avatar.offsetWidth;
+    const iconLeft = (iconRect.left - avatarRect.left) / ratio;
+    const iconTop = (iconRect.top - avatarRect.top) / ratio;
+    const iconRight = iconLeft + iconRect.width / ratio;
+    const iconBottom = iconTop + iconRect.height / ratio;
+    const holeLeft = hole.x.baseVal.value;
+    const holeTop = hole.y.baseVal.value;
+    const holeRight = holeLeft + hole.width.baseVal.value;
+    const holeBottom = holeTop + hole.height.baseVal.value;
+    expect(holeLeft).toBeLessThan(iconLeft);
+    expect(holeTop).toBeLessThan(iconTop);
+    expect(holeRight).toBeGreaterThan(iconRight);
+    expect(holeBottom).toBeGreaterThan(iconBottom);
+    expect((holeLeft + holeRight) / 2).toBeCloseTo((iconLeft + iconRight) / 2, { margin: 1 });
+    expect((holeTop + holeBottom) / 2).toBeCloseTo((iconTop + iconBottom) / 2, { margin: 1 });
+    // icon is on the bottom-right corner, overflowing the avatar
+    expect(iconRight).toBeGreaterThan(avatar.offsetWidth);
 });
 
 test("[text composer] chat: correspondent is typing in chat window", async () => {
@@ -794,8 +832,8 @@ test("[text composer] chat: correspondent is typing in chat window", async () =>
     });
     await start();
     await openMessagingMenu();
-    await click(".o-mail-NotificationItem");
-    await contains("[title='Demo is typing...']", { count: 0 });
+    await contains(".o-mail-NotificationItem:count(1)").click();
+    await waitForNone("[title='Demo is typing...']");
     // simulate receive typing notification from demo "is typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -803,7 +841,7 @@ test("[text composer] chat: correspondent is typing in chat window", async () =>
             is_typing: true,
         })
     );
-    await contains("[title='Demo is typing...']");
+    await waitFor("[title='Demo is typing...']:count(1)");
     // simulate receive typing notification from demo "no longer is typing"
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -811,7 +849,7 @@ test("[text composer] chat: correspondent is typing in chat window", async () =>
             is_typing: false,
         })
     );
-    await contains("[title='Demo is typing...']", { count: 0 });
+    await waitForNone("[title='Demo is typing...']");
 });
 
 test.tags("html composer");
@@ -827,25 +865,24 @@ test("chat: correspondent is typing in chat window", async () => {
         channel_type: "chat",
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openMessagingMenu();
-    await click(".o-mail-NotificationItem");
-    await contains("[title='Demo is typing...']", { count: 0 });
+    await contains(".o-mail-NotificationItem:count(1)").click();
+    await waitForNone("[title='Demo is typing...']");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: true,
         })
     );
-    await contains("[title='Demo is typing...']");
+    await waitFor("[title='Demo is typing...']:count(1)");
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
             channel_id: channelId,
             is_typing: false,
         })
     );
-    await contains("[title='Demo is typing...']", { count: 0 });
+    await waitForNone("[title='Demo is typing...']");
 });
 
 test("[text composer] show typing in member list", async () => {
@@ -861,7 +898,7 @@ test("[text composer] show typing in member list", async () => {
     });
     await start();
     await openDiscuss(channelId);
-    await contains(".o-discuss-ChannelMember", { count: 2 });
+    await waitFor(".o-discuss-ChannelMember:count(2)");
     // simulate other user typing
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -869,23 +906,24 @@ test("[text composer] show typing in member list", async () => {
             is_typing: true,
         })
     );
-    await contains(".o-discuss-ChannelMemberList [title='Other 10 is typing...']");
-    await insertText(".o-mail-Composer-input", "HelloWorld!");
-    await contains(
-        `.o-discuss-ChannelMemberList [title='${serverState.partnerName} is typing...']`
+    await waitFor(`${actionPanel("Members")} [title='Other 10 is typing...']:count(1)`);
+    await insertTextInComposer(".o-mail-Composer", "HelloWorld!");
+    await waitFor(
+        `${actionPanel("Members")} [title='${serverState.partnerName} is typing...']:count(1)`
     );
     await click(".o-mail-Composer button:enabled[aria-label='Send']");
-    await contains(
-        `.o-discuss-ChannelMemberList [title='${serverState.partnerName} is typing...']`,
-        { count: 0 }
+    await waitForNone(
+        `${actionPanel("Members")} [title='${serverState.partnerName} is typing...']`
     );
     await advanceTime(Store.OTHER_LONG_TYPING);
-    await contains(".o-discuss-ChannelMemberList [title='Other 10 is typing...']", { count: 0 });
+    await waitForNone(`${actionPanel("Members")} [title='Other 10 is typing...']`);
     // check editing doesn't trigger is typing
-    await contains(".o-mail-Message-content:has(:text('HelloWorld!'))");
+    await waitFor(".o-mail-Message-content:has(:text('HelloWorld!')):count(1)");
+    await hover(".o-mail-Message");
     await click(".o-mail-Message [title='Expand']");
     await click(".o-dropdown-item:text('Edit')");
-    await insertText(".o-mail-Message .o-mail-Composer-input", "GoodByeWorld!");
+    await waitFor(".o-mail-Message .o-mail-Composer-html:count(1)");
+    await insertTextInComposer(".o-mail-Message .o-mail-Composer", "GoodByeWorld!");
     await animationFrame();
     await advanceTime(SHORT_TYPING / 2);
     await withUser(userId, () =>
@@ -895,10 +933,9 @@ test("[text composer] show typing in member list", async () => {
         })
     );
     await animationFrame();
-    await contains(".o-discuss-ChannelMemberList [title='Other 10 is typing...']");
-    await contains(
-        `.o-discuss-ChannelMemberList [title='${serverState.partnerName} is typing...']`,
-        { count: 0 }
+    await waitFor(`${actionPanel("Members")} [title='Other 10 is typing...']:count(1)`);
+    await waitForNone(
+        `${actionPanel("Members")} [title='${serverState.partnerName} is typing...']`
     );
 });
 
@@ -915,10 +952,9 @@ test("show typing in member list", async () => {
         ],
     });
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(channelId);
-    await contains(".o-discuss-ChannelMember", { count: 2 });
+    await waitFor(".o-discuss-ChannelMember:count(2)");
     // simulate other user typing
     withUser(userId, () =>
         rpc("/discuss/channel/notify_typing", {
@@ -926,36 +962,24 @@ test("show typing in member list", async () => {
             is_typing: true,
         })
     );
-    await contains(".o-discuss-ChannelMemberList [title='Other 10 is typing...']");
-    const threadComposerEditor = {
-        document,
-        editable: document.querySelector(
-            ".o-mail-Composer.o-discussApp .o-mail-Composer-html.odoo-editor-editable"
-        ),
-    };
-    await htmlInsertText(threadComposerEditor, "HelloWorld!");
-    await contains(
-        `.o-discuss-ChannelMemberList [title='${serverState.partnerName} is typing...']`
+    await waitFor(`${actionPanel("Members")} [title='Other 10 is typing...']:count(1)`);
+    await insertTextInComposer(".o-mail-Composer", "HelloWorld!");
+    await waitFor(
+        `${actionPanel("Members")} [title='${serverState.partnerName} is typing...']:count(1)`
     );
     await click(".o-mail-Composer button:enabled[aria-label='Send']");
-    await contains(
-        `.o-discuss-ChannelMemberList [title='${serverState.partnerName} is typing...']`,
-        { count: 0 }
+    await waitForNone(
+        `${actionPanel("Members")} [title='${serverState.partnerName} is typing...']`
     );
     await advanceTime(Store.OTHER_LONG_TYPING);
-    await contains(".o-discuss-ChannelMemberList [title='Other 10 is typing...']", { count: 0 });
+    await waitForNone(`${actionPanel("Members")} [title='Other 10 is typing...']`);
     // check editing doesn't trigger is typing
-    await contains(".o-mail-Message-content:has(:text('HelloWorld!'))");
+    await waitFor(".o-mail-Message-content:has(:text('HelloWorld!')):count(1)");
+    await hover(".o-mail-Message");
     await click(".o-mail-Message [title='Expand']");
     await click(".o-dropdown-item:text('Edit')");
-    await contains(".o-mail-Message .o-mail-Composer-html.odoo-editor-editable");
-    const messageComposerEditor = {
-        document,
-        editable: document.querySelector(
-            ".o-mail-Message .o-mail-Composer-html.odoo-editor-editable"
-        ),
-    };
-    await htmlInsertText(messageComposerEditor, "GoodByeWorld!");
+    await waitFor(".o-mail-Message .o-mail-Composer-html.odoo-editor-editable:count(1)");
+    await insertTextInComposer(".o-mail-Message .o-mail-Composer", "GoodByeWorld!");
     await animationFrame();
     await advanceTime(SHORT_TYPING / 2);
     await withUser(userId, () =>
@@ -965,10 +989,9 @@ test("show typing in member list", async () => {
         })
     );
     await animationFrame();
-    await contains(".o-discuss-ChannelMemberList [title='Other 10 is typing...']");
-    await contains(
-        `.o-discuss-ChannelMemberList [title='${serverState.partnerName} is typing...']`,
-        { count: 0 }
+    await waitFor(`${actionPanel("Members")} [title='Other 10 is typing...']:count(1)`);
+    await waitForNone(
+        `${actionPanel("Members")} [title='${serverState.partnerName} is typing...']`
     );
 });
 
@@ -989,10 +1012,10 @@ test("[text composer] switching to another channel triggers notify_typing to sto
     );
     await start();
     await openDiscuss(chatId);
-    await insertText(".o-mail-Composer-input", "a");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
-    await click(".o-mail-MessagingMenu-tab[data-id='channel']");
-    await click(".o-mail-NotificationItem:has(:text('general'))");
+    await contains(".o-mail-MessagingMenu-tab[data-id='channel']:count(1)").click();
+    await contains(".o-mail-NotificationItem:has(:text('general')):count(1)").click();
     await advanceTime(SHORT_TYPING / 2);
     await expect.waitForSteps(["notify_typing:false"]);
 });
@@ -1014,18 +1037,13 @@ test("switching to another channel triggers notify_typing to stop", async () => 
         expect.step(`notify_typing:${args.is_typing}`)
     );
     await start();
-    const composerService = getService("mail.composer");
-    composerService.setHtmlComposer();
+    getService("mail.composer").setHtmlComposer();
     await openDiscuss(chatId);
-    await contains(".o-mail-Composer-html.odoo-editor-editable");
-    const editor = {
-        document,
-        editable: document.querySelector(".o-mail-Composer-html.odoo-editor-editable"),
-    };
-    await htmlInsertText(editor, "a");
+    await waitFor(".o-mail-Composer-html:count(1)");
+    await insertTextInComposer(".o-mail-Composer", "a");
     await expect.waitForSteps(["notify_typing:true"]);
-    await click(".o-mail-MessagingMenu-tab[data-id='channel']");
-    await click(".o-mail-NotificationItem:has(:text('general'))");
+    await contains(".o-mail-MessagingMenu-tab[data-id='channel']:count(1)").click();
+    await contains(".o-mail-NotificationItem:has(:text('general')):count(1)").click();
     await advanceTime(SHORT_TYPING / 2);
     await expect.waitForSteps(["notify_typing:false"]);
 });

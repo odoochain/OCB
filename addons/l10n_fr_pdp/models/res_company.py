@@ -38,7 +38,7 @@ class ResCompany(models.Model):
         groups='base.group_user',
     )
     l10n_fr_pdp_registered = fields.Boolean(
-        string="Approved Platform Registerd",
+        string="Approved Platform Registered",
         compute="_compute_l10n_fr_pdp_registered",
         groups='base.group_user',
     )
@@ -54,11 +54,11 @@ class ResCompany(models.Model):
             ('simplified_monthly', "Simplified VAT Regime (Monthly)"),
             ('simplified_bimonthly', "Franchised VAT Regime (Bimonthly)"),
         ],
-        string="Flow 10 Report Periodicity",
+        string="Flow 10 Report Frequency",
         default='normal_monthly',
         required=True,
         help="""Legal reporting period for transaction and payments flows according to the TVA regime table.
-        Real Monthly Normal Regime : transactions reported by decade, payments reported monthly
+        Real Monthly Normal Regime : transactions reported every 10 days, payments reported monthly
         Real Normal Quarterly Regime : transactions reported monthly, payments reported monthly
         Simplified VAT Regime (Monthly) : transactions reported monthly, payments reported monthly
         Franchised VAT Regime (Bimonthly) : transactions reported bimonthly, payments reported bimonthly
@@ -88,6 +88,22 @@ class ResCompany(models.Model):
         string="Authentication IAP UUID",
         groups='account.group_account_invoice',
     )
+
+    def _l10n_fr_pdp_uses_french_terminology(self):
+        self.ensure_one()
+        return self.account_fiscal_country_id.code in {'FR', 'GP', 'MQ', 'RE'}
+
+    def _get_einvoicing_network_name(self):
+        self.ensure_one()
+        if self._l10n_fr_pdp_uses_french_terminology():
+            return self.env._("the Approved Platform")
+        return super()._get_einvoicing_network_name()
+
+    def _get_einvoicing_identifier_name(self):
+        self.ensure_one()
+        if self._l10n_fr_pdp_uses_french_terminology():
+            return self.env._("French e-invoicing identifier")
+        return super()._get_einvoicing_identifier_name()
 
     @api.depends('partner_id.routing_identifier')
     def _compute_pdp_identifier(self):
@@ -182,10 +198,9 @@ class ResCompany(models.Model):
         })
         super()._reset_peppol_configuration()
 
-    def _peppol_supported_document_types(self):
-        """Returns a flattened dictionary of all supported document types."""
+    def _pdp_supported_document_types(self):
+        """Returns a flattened dictionary of French PDP supported document types."""
         return {
-            **super()._peppol_supported_document_types(),
             'urn:un:unece:uncefact:data:standard:CrossDomainAcknowledgementAndResponse:100::CrossDomainAcknowledgementAndResponse##urn:peppol:france:billing:cdv:1.0::D22B': "French CDAR (Lifecycle Messages)",
             'urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017::2.1': "UBL V2.1 Invoice",
             'urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2::CreditNote##urn:cen.eu:en16931:2017::2.1': "UBL V2.1 CreditNote",

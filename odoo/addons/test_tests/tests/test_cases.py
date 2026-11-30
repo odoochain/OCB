@@ -1,8 +1,8 @@
-# -*- coding: utf-8 -*-
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 import logging
 import requests
 import threading
+from concurrent.futures import Future
 
 from odoo.http import route, Controller, request
 from odoo.tests.common import HttpCase, tagged, ChromeBrowser, TEST_CURSOR_COOKIE_NAME, Like, TransactionCase
@@ -44,6 +44,28 @@ class TestTransactionCase(TransactionCase):
         self.assertEqual(pid, partner.id, "ref() should resolve xid to database ID")
         partner2 = self.browse_ref(xid)
         self.assertEqual(partner, partner2, "browse_ref() should resolve xid to browse records")
+
+
+@tagged('at_install', '-post_install')
+class TestForbiddenCreate(TransactionCase):
+    _monitored_create_models = (('test_testing_utilities.c', 'raise'),)
+
+    def test_create_is_forbidden(self):
+        with self.assertRaisesRegex(AssertionError, 'Creating test_testing_utilities.c records is disabled'):
+            self.env['test_testing_utilities.c'].create({'name': 'forbidden'})
+
+    def test_create_escape_hatch(self):
+        with self.allow_model_create('test_testing_utilities.c'):
+            record = self.env['test_testing_utilities.c'].create({'name': 'allowed'})
+        self.assertTrue(record)
+
+        with self.assertRaisesRegex(AssertionError, 'Creating test_testing_utilities.c records is disabled'):
+            self.env['test_testing_utilities.c'].create({'name': 'forbidden again'})
+
+    def test_escape_hatch_rejects_unguarded_models(self):
+        with self.assertRaisesRegex(ValueError, 'Models are not guarded against create: res.partner'):
+            with self.allow_model_create('res.partner'):
+                pass
 
 
 class TestHttpCase(HttpCase):
@@ -132,6 +154,28 @@ class TestChromeBrowserOddDimensions(TestChromeBrowser):
     browser_size = "1215x768"
 
 
+@tagged('-at_install', 'post_install')
+class TestChromeBrowserShutdown(HttpCase):
+    def test_close_without_answer(self):
+        """Chrome can close the devtools connection before answering Browser.close."""
+        browser = ChromeBrowser(self)
+        websocket_send = ChromeBrowser._websocket_send
+        close_request = None
+
+        def close_connection(browser, method, **kwargs):
+            nonlocal close_request
+            if method != 'Browser.close':
+                return websocket_send(browser, method, **kwargs)
+            close_request = browser._responses[next(browser._request_id)] = Future()
+            browser.ws.close()
+            return close_request
+
+        with patch.object(ChromeBrowser, '_websocket_send', close_connection):
+            with self.assertNoLogs('odoo.tests.common', 'WARNING'):
+                browser.stop()
+        self.assertTrue(close_request.cancelled())
+
+
 class TestRequestRemainingCommon(HttpCase):
     # This test case tries to reproduce the case where a request is lost between two test and is execute during the secone one.
     #
@@ -191,7 +235,7 @@ class TestRequestRemainingCommon(HttpCase):
         self.env.cr.fetchall()
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestRequestRemainingNoCookie(TestRequestRemainingCommon):
     def test_requests_a(self):
         self._test_requests_a()
@@ -206,7 +250,7 @@ class TestRequestRemainingNoCookie(TestRequestRemainingCommon):
         )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestRequestRemainingNotEnabled(TestRequestRemainingCommon):
     def test_requests_a(self):
         self._test_requests_a(cookie=True)
@@ -221,7 +265,7 @@ class TestRequestRemainingNotEnabled(TestRequestRemainingCommon):
         )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestRequestRemainingStartDuringNext(TestRequestRemainingCommon):
     def test_requests_a(self):
         self._test_requests_a(cookie=True)
@@ -236,7 +280,7 @@ class TestRequestRemainingStartDuringNext(TestRequestRemainingCommon):
         )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestRequestRemainingAfterFirstCheck(TestRequestRemainingCommon):
     """
     This test is more specific to the current implem and check what happens if the lock is aquired after the next thread
@@ -303,9 +347,7 @@ class TestEnv(TransactionCase):
         The main goal of the test is actually to check the values of the
         environment after this test execution (see test_env_company_part_02)
         """
-        company = self.env['res.company'].create({
-            "name": "Test Company",
-        })
+        company = self.env.ref('base.test_company')
         self.env.user.write({
             'company_id': company.id,
             'company_ids': [(4, company.id), (4, self.env.company.id)],

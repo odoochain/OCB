@@ -12,7 +12,7 @@ import {
     test,
     waitForNone,
 } from "@odoo/hoot";
-import { animationFrame, queryOne, scroll, waitFor } from "@odoo/hoot-dom";
+import { animationFrame, press, queryOne, scroll, waitFor } from "@odoo/hoot-dom";
 import { contains } from "@web/../tests/web_test_helpers";
 import { PLATFORMS } from "@html_editor/main/media/media_dialog/video_selector";
 import {
@@ -58,12 +58,12 @@ test("change the background shape of elements", async () => {
             </div>
         </div>`);
     await contains(":iframe .selector").click();
-    await contains("div[data-label='Shape'] button.o-hb-btn").click();
+    await contains("div[data-label='Shape'] button.o_hb_btn").click();
     expect(
-        ".o_pager_container .o-hb-bg-shape-btn:nth-child(1) .btn.active[data-action-id='setBackgroundShape']"
+        ".o_pager_container .o_hb_bg_shape_btn:nth-child(1) .btn.active[data-action-id='setBackgroundShape']"
     ).toHaveCount();
     await contains(
-        ".o_pager_container .o-hb-bg-shape-btn:nth-child(2) .btn:not(.active)[data-action-id='setBackgroundShape']"
+        ".o_pager_container .o_hb_bg_shape_btn:nth-child(2) .btn:not(.active)[data-action-id='setBackgroundShape']"
     ).click();
     expect(":iframe .selector div#first").toHaveAttribute(
         "data-oe-shape-data",
@@ -134,6 +134,13 @@ test("Change the background position and click out of the iframe", async () => {
     expect("button[data-icon='undo']").not.toBeEnabled();
 });
 
+test("Change the background position and save with Alt+S", async () => {
+    await dragAndDropBgImage();
+    await press(["alt", "s"]);
+    await animationFrame();
+    expect(".o_we_image_position_overlay").toHaveCount(0);
+});
+
 test("Background position overlay layout", async () => {
     expect.assertions(18);
 
@@ -147,11 +154,10 @@ test("Background position overlay layout", async () => {
     );
 
     const iframe = getEditor().editable.ownerDocument.defaultView.frameElement;
-    const body = queryOne(":iframe body");
     const section = queryOne(":iframe .container section");
 
     const testLayout = async (mobile) => {
-        // In mobile preview, the iframe is scaled by the o-mobile-phone SCSS mixin.
+        // In mobile preview, the iframe is scaled by the o_mobile_phone class.
         // This mixin creates multiple similar CSS rules with different scales
         // that activate depending on the screen size.
         // The following scale of 0.87 is just one of them. It is here to have
@@ -163,22 +169,22 @@ test("Background position overlay layout", async () => {
         }
         await openBgPositionOverlay(section, waitSidebarUpdated);
 
-        // The overlay should cover exactly the iframe
+        // The overlay should cover the whole builder viewport.
         const iframeRect = iframe.getBoundingClientRect();
         const bgOverlayRect = queryOne(".o_we_image_position_overlay").getBoundingClientRect();
-        expect(bgOverlayRect.left).toBeCloseTo(iframeRect.left);
-        expect(bgOverlayRect.top).toBeCloseTo(iframeRect.top);
-        expect(bgOverlayRect.width).toBeCloseTo(body.clientWidth * iframeContainerScale);
-        expect(bgOverlayRect.height).toBeCloseTo(body.clientHeight * iframeContainerScale);
+        expect(bgOverlayRect.left).toBe(0);
+        expect(bgOverlayRect.top).toBe(0);
+        expect(bgOverlayRect.width).toBe(window.innerWidth);
+        expect(bgOverlayRect.height).toBe(window.innerHeight);
 
         // The content of the overlay should cover the editing element
         const editingElementRect = section.getBoundingClientRect();
         const overlayContentStyle = getComputedStyle(queryOne(".o_we_overlay_content"));
         expect(parseFloat(overlayContentStyle.left)).toBeCloseTo(
-            editingElementRect.left * iframeContainerScale
+            iframeRect.left + editingElementRect.left * iframeContainerScale
         );
         expect(parseFloat(overlayContentStyle.top)).toBeCloseTo(
-            editingElementRect.top * iframeContainerScale
+            iframeRect.top + editingElementRect.top * iframeContainerScale
         );
         expect(parseFloat(overlayContentStyle.width)).toBeCloseTo(
             editingElementRect.width * iframeContainerScale
@@ -422,9 +428,9 @@ test("changing shape's background color doesn't hide the shape itself", async ()
         }
     );
     await contains(":iframe section").click();
-    await contains("div[data-label='Shape'] button.o-hb-btn").click();
+    await contains("div[data-label='Shape'] button.o_hb_btn").click();
     await contains(
-        ".o_pager_container .o-hb-bg-shape-btn [data-action-value='html_builder/Connections/01'][data-action-id='setBackgroundShape']"
+        ".o_pager_container .o_hb_bg_shape_btn [data-action-value='html_builder/Connections/01'][data-action-id='setBackgroundShape']"
     ).click();
     await waitSidebarUpdated();
     const backgroundImageValue = getComputedStyle(queryOne(":iframe .o_we_shape")).backgroundImage;
@@ -565,9 +571,9 @@ test("can customize background shape groups", async () => {
 
     await setupWebsiteBuilder(`<section>AAAA</section>`);
     await contains(":iframe section").click();
-    await contains("div[data-label='Shape'] button.o-hb-btn").click();
+    await contains("div[data-label='Shape'] button.o_hb_btn").click();
     expect(".o_pager_container").toHaveText(/Custom/);
-    expect("button.o-hb-select-pager-tab[data-group-id='extra']").toHaveCount(1);
+    expect("button.o_hb_select_pager_tab[data-group-id='extra']").toHaveCount(1);
     expect("[data-action-value='html_builder/Connections/01']").toHaveCount(1);
     expect("[data-action-value='html_builder/Connections/02']").toHaveCount(1);
     await contains("[data-action-value='html_builder/Connections/01']").click();
@@ -728,7 +734,7 @@ test("Change the background position when multiple background layer is applied",
     expect(section).toHaveStyle("background-size: cover");
     await contains("[data-label='Background'] .o_we_color_preview").click();
     await contains(".o_font_color_selector .gradient-tab").click();
-    await contains(".o_colorpicker_sections .o_gradient_color_button").click();
+    await contains(".o_colorpicker_gradient_section .o_gradient_color_button").click();
     await contains("[data-label='Position'] .dropdown-toggle").click();
     await contains("[data-action-value='repeat-pattern']").click();
     expect(section).toHaveClass("o_bg_img_opt_repeat");

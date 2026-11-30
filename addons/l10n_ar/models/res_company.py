@@ -12,12 +12,18 @@ class ResCompany(models.Model):
         related='partner_id.l10n_ar_gross_income_type', string='Gross Income', readonly=False,
         help="This field is required in order to print the invoice report properly")
     l10n_ar_afip_responsibility_type_id = fields.Many2one(
-        domain="[('code', 'in', [1, 4, 6])]", related='partner_id.l10n_ar_afip_responsibility_type_id', readonly=False)
+        ui_domain="[('code', 'in', [1, 4, 6])]", related='partner_id.l10n_ar_afip_responsibility_type_id', readonly=False)
     l10n_ar_company_requires_vat = fields.Boolean(compute='_compute_l10n_ar_company_requires_vat', string='Company Requires Vat?')
     l10n_ar_afip_start_date = fields.Date('Activities Start')
     l10n_ar_arca_activity_id = fields.Many2one(
         'l10n_ar.arca.activity', string='Principal Activity',
         help="Principal registered activity of the company. This is used to generate the IVA Simple CSV Tax Reports.")
+    l10n_ar_final_consumer_limit = fields.Monetary(
+        string="AR Final Consumer Max Amount",
+        default=10_000_000,
+        help="Order total above which a Consumidor Final must provide their DNI."
+        " Set by ARCA for sales to an unidentified Consumidor Final.",
+    )
 
     @api.onchange('country_id')
     def onchange_country(self):

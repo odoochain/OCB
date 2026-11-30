@@ -93,10 +93,11 @@ export class StaticList extends DataPoint {
         this._needsReordering = false;
         this._tmpIncreaseLimit = 0;
         // In kanban and non editable list views, x2many records can be opened in a form view in
-        // dialog, which may contain other fields than the kanban or list view. The next set keeps
+        // dialog, which may contain other fields than the kanban or list view. The next map keeps
         // tracks of records we already opened in dialog and thus for which we already modified the
-        // config to add the form view's fields in activeFields.
-        this._extendedRecords = new Set();
+        // config to add the form view's fields in activeFields. It also stores the optional
+        // position at which each new record must be added to the list.
+        this._extendedRecords = new Map();
 
         this.count = this.resIds.length;
         this.handleField = Object.keys(this.activeFields).find(
@@ -224,7 +225,11 @@ export class StaticList extends DataPoint {
 
     delete(record) {
         return this.model.mutex.exec(async () => {
-            await this._applyCommands([[x2ManyCommands.DELETE, record.resId || record._virtualId]]);
+            const recordId = record.resId || record._virtualId;
+            if (!this._currentIds.includes(recordId)) {
+                return;
+            }
+            await this._applyCommands([[x2ManyCommands.DELETE, recordId]]);
             // All records of last page are deleted => reload the new last page
             if (this.count === this.offset) {
                 await this._load({ offset: Math.max(this.offset - this.limit, 0) });
@@ -268,6 +273,7 @@ export class StaticList extends DataPoint {
      * @param {Object} [params.context]
      * @param {boolean} [params.withoutParent]
      * @param {string} [params.mode]
+     * @param {"top"|"bottom"} [params.position]
      * @param {RelationalRecord} [record]
      * @returns {RelationalRecord}
      */
@@ -350,13 +356,14 @@ export class StaticList extends DataPoint {
                     activeFields,
                     context: params.context,
                     withoutParent: params.withoutParent,
+                    position: params.position,
                     manuallyAdded: true,
                 });
                 record._activeFieldsToRestore = { ...this.config.activeFields };
                 record._noUpdateParent = true;
             }
             // mark the record as being extended, to go through case 1.1 next time
-            this._extendedRecords.add(record.id);
+            this._extendedRecords.set(record.id, params.position);
 
             return record;
         });
@@ -471,7 +478,8 @@ export class StaticList extends DataPoint {
         return this.model.mutex.exec(async () => {
             if (!this._currentIds.includes(record.isNew ? record._virtualId : record.resId)) {
                 // new record created, not yet in the list
-                await this._addRecord(record);
+                const position = this._extendedRecords.get(record.id);
+                await this._addRecord(record, { position });
             } else if (!record.dirty) {
                 return;
             }
@@ -689,7 +697,13 @@ export class StaticList extends DataPoint {
                         if (linkToIndex >= 0) {
                             ownCommands.splice(linkToIndex, 1);
                         } else {
-                            addOwnCommand([UNLINK, command[1]]);
+                            const hasCreateCommand = ownCommands.some(
+                                (x) => x.command[0] === CREATE
+                            );
+                            ownCommands.splice(0); // reset to the empty list
+                            if (!hasCreateCommand) {
+                                addOwnCommand([UNLINK, command[1]]);
+                            }
                         }
                     }
                     removedIds[command[1]] = true;
@@ -1007,7 +1021,7 @@ export class StaticList extends DataPoint {
             }
         }
 
-        const changesList = records.map((record) => {
+        const recordsList = records.map((record) => {
             const changes = { ...copyRecordData(record, copyFields) };
             if (this.handleField) {
                 changes[this.handleField] = sequence++;
@@ -1016,7 +1030,13 @@ export class StaticList extends DataPoint {
                 changes[this.config.relationField] = { ...parentChanges };
             }
 
-            return changes;
+            // keep ids false since we're creating new records
+            return {
+                id: false,
+                virtual_id: false,
+                values: changes,
+                field_names: [],
+            };
         });
 
         const fieldsSpec = getFieldsSpec(this.activeFields, this.fields, this.evalContext, {
@@ -1026,13 +1046,13 @@ export class StaticList extends DataPoint {
         const responses = await this.model.orm.call(
             this.resModel,
             "onchange_batch",
-            [changesList, [], fieldsSpec],
+            [recordsList, fieldsSpec],
             {
-                context: this.context,
+                context: { ...this.context, ...options.context },
             }
         );
 
-        const valuesList = responses.map(({ value, warning }) => {
+        const valuesList = responses.map(({ result: { value, warning } }) => {
             if (warning) {
                 this.model._displayOnchangeWarning(warning);
             }

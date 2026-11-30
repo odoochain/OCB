@@ -1,10 +1,10 @@
 import { defineTestMailModels } from "@test_mail/../tests/test_mail_test_helpers";
-import { beforeEach, describe, test, expect } from "@odoo/hoot";
-import { queryOne, waitUntil } from "@odoo/hoot-dom";
+import { beforeEach, describe, test, expect, mockUserAgent } from "@odoo/hoot";
+import { queryOne, waitFor, waitForNone, waitUntil } from "@odoo/hoot-dom";
 import { animationFrame } from "@odoo/hoot-mock";
 import {
     click,
-    contains,
+    listenStoreFetch,
     openFormView,
     registerArchs,
     start,
@@ -13,7 +13,9 @@ import {
     SIZES,
     dragenterFiles,
     dropFiles,
+    waitStoreFetch,
 } from "@mail/../tests/mail_test_helpers";
+import { patchWithCleanup } from "@web/../tests/web_test_helpers";
 import { browser } from "@web/core/browser/browser";
 import { patch } from "@web/core/utils/patch";
 
@@ -122,15 +124,139 @@ test("Attachment view popout controls test", async () => {
     await popoutClick(".o_move_previous");
     await popoutContains("iframe");
     popoutWindow.close();
-    await contains(".o_attachment_preview:not(.d-none)");
+    await waitFor(".o_attachment_preview:not(.d-none):count(1)");
     expect(".o_attachment_preview").toBeVisible();
     await click(".o_attachment_preview .o_move_next");
-    await contains(".o_attachment_preview img");
+    await waitFor(".o_attachment_preview img:count(1)");
     await click(".o_attachment_preview .o_move_previous");
-    await contains(".o_attachment_preview iframe");
+    await waitFor(".o_attachment_preview iframe:count(1)");
     await click(".o_attachment_preview .o_attachment_control");
     await animationFrame();
     expect(".o_attachment_preview").not.toBeVisible();
+});
+
+test("Attachment view popout keeps its content when the main window is resized", async () => {
+    const pyEnv = await startServer();
+    const recordId = pyEnv["mail.test.simple.main.attachment"].create({});
+    pyEnv["ir.attachment"].create({
+        mimetype: "image/jpeg",
+        res_id: recordId,
+        res_model: "mail.test.simple.main.attachment",
+    });
+    registerArchs({
+        "mail.test.simple.main.attachment,false,form": `
+            <form string="Test document">
+                <div class="o_popout_holder"/>
+                <sheet>
+                    <field name="name"/>
+                </sheet>
+                <div class="o_attachment_preview"/>
+                <chatter/>
+            </form>`,
+    });
+    patchUiSize({ size: SIZES.XXL });
+    await start();
+    await openFormView("mail.test.simple.main.attachment", recordId);
+    await click(".o_attachment_preview .o_attachment_control");
+    await popoutContains("img");
+    await waitFor(".o-mail-Form-chatter.o-isInFormSheetBg:count(1)");
+    await patchUiSize({ size: SIZES.LG });
+    await waitFor(".o-mail-Form-chatter:not(.o-isInFormSheetBg):count(1)");
+    await popoutContains("img");
+});
+
+async function hasFloatingPopoutControl(count) {
+    if (count === 0) {
+        await waitForNone(".o_attachment_preview .o_attachment_control");
+    } else {
+        await waitFor(`.o_attachment_preview .o_attachment_control:count(${count})`);
+    }
+}
+
+test("Floating popout control is shown on desktop", async () => {
+    const pyEnv = await startServer();
+    const recordId = pyEnv["mail.test.simple.main.attachment"].create({});
+    pyEnv["ir.attachment"].create({
+        mimetype: "image/jpeg",
+        res_id: recordId,
+        res_model: "mail.test.simple.main.attachment",
+    });
+    registerArchs({
+        "mail.test.simple.main.attachment,false,form": `
+            <form string="Test document">
+                <sheet>
+                    <field name="name"/>
+                </sheet>
+                <div class="o_attachment_preview"/>
+                <chatter/>
+            </form>`,
+    });
+    patchUiSize({ size: SIZES.XXL });
+    listenStoreFetch("mail.thread");
+    await start();
+    await openFormView("mail.test.simple.main.attachment", recordId);
+    await waitStoreFetch("mail.thread");
+    await hasFloatingPopoutControl(1);
+});
+
+test("Floating popout control is hidden on mobile", async () => {
+    const pyEnv = await startServer();
+    const recordId = pyEnv["mail.test.simple.main.attachment"].create({});
+    pyEnv["ir.attachment"].create({
+        mimetype: "image/jpeg",
+        res_id: recordId,
+        res_model: "mail.test.simple.main.attachment",
+    });
+    registerArchs({
+        "mail.test.simple.main.attachment,false,form": `
+            <form string="Test document">
+                <sheet>
+                    <field name="name"/>
+                </sheet>
+                <div class="o_attachment_preview"/>
+                <chatter/>
+            </form>`,
+    });
+    patchUiSize({ size: SIZES.XXL });
+    mockUserAgent("android");
+    listenStoreFetch("mail.thread");
+    await start();
+    await openFormView("mail.test.simple.main.attachment", recordId);
+    await waitFor(".o-mail-Attachment:count(1)");
+    await waitStoreFetch("mail.thread");
+    await hasFloatingPopoutControl(0);
+});
+
+test("Popout does not crash when the browser blocks the popup", async () => {
+    const pyEnv = await startServer();
+    const recordId = pyEnv["mail.test.simple.main.attachment"].create({});
+    pyEnv["ir.attachment"].create({
+        mimetype: "image/jpeg",
+        res_id: recordId,
+        res_model: "mail.test.simple.main.attachment",
+    });
+    registerArchs({
+        "mail.test.simple.main.attachment,false,form": `
+            <form string="Test document">
+                <sheet>
+                    <field name="name"/>
+                </sheet>
+                <div class="o_attachment_preview"/>
+                <chatter/>
+            </form>`,
+    });
+    patchUiSize({ size: SIZES.XXL });
+    patchWithCleanup(window, { open: () => null });
+    listenStoreFetch("mail.thread");
+    await start();
+    await openFormView("mail.test.simple.main.attachment", recordId);
+    await waitStoreFetch("mail.thread");
+    await click(".o_attachment_preview .o_attachment_control");
+    await animationFrame();
+    // No crash occurred (an uncaught error would be reported as unverified by Hoot),
+    // and hooks.afterPopoutClosed() reverted the hideAttachmentView() call made
+    // by hooks.beforePopout() before the popout was aborted.
+    expect(".o_attachment_preview").not.toHaveClass("d-none");
 });
 
 test("Chatter main attachment: can change from non-viewable to viewable", async () => {
@@ -164,17 +290,17 @@ test("Chatter main attachment: can change from non-viewable to viewable", async 
     patchUiSize({ size: SIZES.XXL });
     await start();
     await openFormView("mail.test.simple.main.attachment", recordId);
-    await contains("button[aria-label='Attach files']:enabled");
+    await waitFor("button[aria-label='Attach files']:enabled:count(1)");
     // Add a PDF file
     const pdfFile = new File([new Uint8Array(1)], "text.pdf", { type: "application/pdf" });
     await dragenterFiles(".o-mail-Chatter", [pdfFile]);
     await dropFiles(".o-Dropzone", [pdfFile]);
-    await contains(".o_attachment_preview");
-    await contains(".o-mail-Attachment > iframe", { count: 0 }); // The viewer tries to display the text file not the PDF
+    await waitFor(".o_attachment_preview:count(1)");
+    await waitForNone(".o-mail-Attachment > iframe"); // The viewer tries to display the text file not the PDF
 
     // Switch to the PDF file in the viewer
     await click(".o_move_next");
-    await contains(".o-mail-Attachment > iframe"); // There should be iframe for PDF viewer
+    await waitFor(".o-mail-Attachment > iframe:count(1)"); // There should be iframe for PDF viewer
 });
 
 test.skip("Attachment view / chatter popout across multiple records test", async () => {
@@ -236,7 +362,7 @@ test.skip("Attachment view / chatter popout across multiple records test", async
         await click(".o_pager_previous");
         await popoutContains("iframe");
         popoutWindow.close();
-        await contains(".o_attachment_preview:not(.d-none)");
+        await waitFor(".o_attachment_preview:not(.d-none):count(1)");
     }
 
     patchUiSize({ size: SIZES.XXL });

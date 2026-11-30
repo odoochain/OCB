@@ -1,9 +1,8 @@
 import { proxy } from "@odoo/owl";
-import { Plugin } from "../../plugin";
+import { Plugin, shared } from "../../plugin";
 import { _t } from "@web/core/l10n/translation";
 import { isImageUrl } from "@html_editor/utils/url";
 import { ImageToolbarDropdown } from "./image_toolbar_dropdown";
-import { isHtmlContentSupported } from "@html_editor/core/selection_plugin";
 import { boundariesOut } from "@html_editor/utils/position";
 import { READ, withSequence } from "@html_editor/utils/resource";
 import { callbacksForCursorUpdate } from "@html_editor/utils/selection";
@@ -20,6 +19,8 @@ const IMAGE_PADDING = [
     { name: _t("XL"), value: 5 },
 ];
 
+const IMAGE_PADDING_CLASS_REGEX = /^p-[0-9]$/;
+
 const IMAGE_SIZE = [
     { name: _t("Default"), value: "" },
     { name: _t("100%"), value: "100%" },
@@ -34,12 +35,6 @@ const IMAGE_ALIGNMENT = [
 ];
 
 /**
- * @typedef { Object } ImageShared
- * @property { ImagePlugin['getTargetedImage'] } getTargetedImage
- * @property { ImagePlugin['previewImage'] } previewImage
- */
-
-/**
  * @typedef {((img: HTMLImageElement) => void | true)[]} delete_image_overrides
  * @typedef {((img: HTMLImageElement) => boolean)[]} image_name_providers
  */
@@ -47,8 +42,7 @@ const IMAGE_ALIGNMENT = [
 export class ImagePlugin extends Plugin {
     static id = "image";
     static dependencies = ["history", "dom", "selection"];
-    static shared = ["getTargetedImage", "previewImage"];
-    toolbarNamespace = "image";
+    static shared = shared(["getTargetedImage", "previewImage"]);
     /** @type {import("plugins").EditorResources} */
     resources = {
         user_commands: [
@@ -58,29 +52,24 @@ export class ImagePlugin extends Plugin {
                 icon: "delete",
                 iconClass: "oi-filled text-danger",
                 run: this.deleteImage.bind(this),
-                isAvailable: isHtmlContentSupported,
             },
             {
                 id: "previewImage",
                 description: _t("Preview image"),
                 icon: "zoom_in",
                 run: this.previewImage.bind(this),
-                isAvailable: isHtmlContentSupported,
             },
             {
                 id: "resizeImage",
                 run: this.resizeImage.bind(this),
-                isAvailable: isHtmlContentSupported,
             },
         ],
-        toolbar_namespace_providers: [
-            (targetedNodes) => {
-                if (
-                    targetedNodes.length &&
-                    targetedNodes.every((node) => node.nodeName === "IMG")
-                ) {
-                    return this.toolbarNamespace;
-                }
+        properties: [
+            {
+                predicate: "IMG",
+                toolbar: "image",
+                // Clicking an image selects it rather than putting a cursor next to it.
+                selectableOnClick: true,
             },
         ],
         toolbar_groups: [
@@ -98,11 +87,8 @@ export class ImagePlugin extends Plugin {
                     items: IMAGE_ALIGNMENT,
                     getDisplay: () => this.imageAlignment,
                     focusEditable: () => this.dependencies.selection.focusEditable(),
-                    onSelected: (item) => {
-                        this.setImageAlignment(item);
-                    },
+                    previewableOperation: this.dependencies.history.makePreviewableOperation((item) => this.setImageAlignment(item)),
                 },
-                isAvailable: isHtmlContentSupported,
             }),
             withSequence(30, {
                 id: "image_padding",
@@ -112,13 +98,13 @@ export class ImagePlugin extends Plugin {
                 props: {
                     name: "image_padding",
                     icon: "padding",
+                    getDisplay: () => this.imagePadding,
                     items: IMAGE_PADDING,
                     focusEditable: () => this.dependencies.selection.focusEditable(),
-                    onSelected: (item) => {
-                        this.setImagePadding({ size: item.value });
-                    },
+                    previewableOperation: this.dependencies.history.makePreviewableOperation((item) =>
+                        this.setImagePadding({ size: item.value })
+                    ),
                 },
-                isAvailable: isHtmlContentSupported,
             }),
             {
                 id: "image_size",
@@ -131,18 +117,18 @@ export class ImagePlugin extends Plugin {
                     items: IMAGE_SIZE,
                     focusEditable: () => this.dependencies.selection.focusEditable(),
                     icon: "resize",
-                    onSelected: (item) => {
+                    previewableOperation: this.dependencies.history.makePreviewableOperation((item) => {
                         this.resizeImage({ size: item.value });
                         this.updateImageParams();
-                    },
+                    }),
                 },
-                isAvailable: (selection) =>
-                    isHtmlContentSupported(selection) && (this.config.allowImageResize ?? true),
+                isAvailable: () => this.config.allowImageResize ?? true,
             },
             {
                 id: "image_preview",
                 groupId: "image_actions",
                 commandId: "previewImage",
+                opensUi: true,
             },
             {
                 id: "image_delete",
@@ -152,9 +138,19 @@ export class ImagePlugin extends Plugin {
         ],
 
         /** Handlers */
+        on_will_save_media_dialog_handlers: async (elements) => {
+            for (const element of elements) {
+                // Reset dimension attributes from previous image.
+                if (element && element.tagName === "IMG") {
+                    element.removeAttribute("height");
+                    element.removeAttribute("width");
+                }
+            }
+        },
         on_selectionchange_handlers: withSequence(READ, this.updateImageParams.bind(this)),
         on_history_commit_undone_handlers: this.updateImageParams.bind(this),
         on_history_commit_redone_handlers: this.updateImageParams.bind(this),
+        on_savepoint_restored_handlers: this.updateImageParams.bind(this),
         should_show_hint_predicates: (node) => {
             if (isElementOverlappingAnyFloatingImage(closestBlock(node))) {
                 return false;
@@ -163,10 +159,12 @@ export class ImagePlugin extends Plugin {
 
         /** Providers */
         paste_media_url_command_providers: this.getCommandForImageUrlPaste.bind(this),
+        on_editor_started_handlers: withSequence(0, this.moveSizeAttributesToStyle.bind(this)),
     };
 
     setup() {
-        this.imageSize = proxy({ displayName: "Default" });
+        this.imageSize = proxy({ displayName: "Default", value: "" });
+        this.imagePadding = proxy({ value: 0 });
         this.addDomListener(this.editable, "pointerdown", (e) => {
             const selection = this.dependencies.selection.getEditableSelection();
             if (selection.isCollapsed && e.target.tagName === "IMG") {
@@ -174,31 +172,66 @@ export class ImagePlugin extends Plugin {
             }
         });
         this.imageAlignment = proxy({ displayIcon: "format_image_inline_left" });
-        this.addDomListener(this.editable, "click", (e) => {
-            if (e.target.tagName === "IMG") {
-                this.setSelectionAroundImage(e.target);
-            }
-        });
         this.fileViewer = this.services.fileViewer();
     }
 
+    moveSizeAttributesToStyle() {
+        // During `convert_inline`, image elements may receive `width` and `height` attributes,
+        // along with inline styles. These attributes force specific dimensions, which breaks
+        // the fallback to default sizing. We remove them here to allow proper resizing behavior.
+        // The attributes will be re-applied on save.
+        for (const img of this.editable.querySelectorAll("img[width], img[height]")) {
+            const width = img.getAttribute("width");
+            const height = img.getAttribute("height");
+            // If the attributes are numbers without units, then they are not
+            // meant to signify the rendered width and height of the image but
+            // its intrisic dimensions, so the browser can reserve the correct
+            // space before the image is downloaded, so those are not converted.
+            if (isNaN(width)) {
+                img.style.setProperty("width", width);
+                img.removeAttribute("width");
+            }
+            if (isNaN(height)) {
+                img.style.setProperty("height", height);
+                img.removeAttribute("height");
+            }
+        }
+    }
+
     destroy() {
+        this.fileViewer.close();
         super.destroy();
     }
 
-    get imageSizeName() {
-        const targetedImg = this.getTargetedImage();
+    /**
+     * @param {HTMLImageElement} [targetedImg]
+     */
+    getImageSize(targetedImg) {
         if (!targetedImg) {
-            return "Default";
+            return { displayName: "Default", value: "" };
         }
-        return targetedImg.style.width || `${targetedImg.width}px`;
+        return {
+            displayName: targetedImg.style.width || `${targetedImg.width}px`,
+            value: targetedImg.style.width,
+        };
     }
 
     /**
+     * @param {HTMLImageElement} [targetedImg]
+     * @returns {number} padding size of the `p-N` class, 0 if none
+     */
+    getImagePadding(targetedImg) {
+        const paddingClass = [...(targetedImg?.classList || [])].find((c) =>
+            IMAGE_PADDING_CLASS_REGEX.test(c)
+        );
+        return paddingClass ? Number(paddingClass.slice(-1)) : 0;
+    }
+
+    /**
+     * @param {HTMLImageElement} [targetedImg]
      * @returns {string} icon class
      */
-    get imageAlignmentIcon() {
-        const targetedImg = this.getTargetedImage();
+    getImageAlignmentIcon(targetedImg) {
         if (targetedImg) {
             for (const { value, icon } of IMAGE_ALIGNMENT) {
                 if (value && targetedImg.classList.contains(value)) {
@@ -228,11 +261,12 @@ export class ImagePlugin extends Plugin {
             return;
         }
         for (const classString of targetedImg.classList) {
-            if (classString.match(/^p-[0-9]$/)) {
+            if (IMAGE_PADDING_CLASS_REGEX.test(classString)) {
                 targetedImg.classList.remove(classString);
             }
         }
         targetedImg.classList.add(`p-${size}`);
+        this.imagePadding.value = size;
         this.dependencies.history.commit();
     }
     resizeImage({ size } = {}) {
@@ -264,7 +298,10 @@ export class ImagePlugin extends Plugin {
         };
         this.document.getSelection().collapseToEnd();
         this.document.activeElement.blur();
-        this.fileViewer.open(fileModel);
+        const onClose = () => {
+            this.dependencies.selection.focusEditable();
+        };
+        this.fileViewer.open(fileModel, undefined, { onCloseCallback: onClose });
     }
 
     deleteImage() {
@@ -286,18 +323,6 @@ export class ImagePlugin extends Plugin {
     getTargetedImage() {
         const targetedNodes = this.dependencies.selection.getTargetedNodes();
         return targetedNodes.find((node) => node.tagName === "IMG");
-    }
-
-    hasImageSize(size) {
-        const targetedImg = this.getTargetedImage();
-        return targetedImg?.style?.width === size;
-    }
-
-    isSelectionShaped(shape) {
-        const targetedNodes = this.dependencies.selection
-            .getTargetedNodes()
-            .filter((n) => n.tagName === "IMG" && n.classList.contains(shape));
-        return targetedNodes.length > 0;
     }
 
     /**
@@ -324,18 +349,23 @@ export class ImagePlugin extends Plugin {
     }
 
     updateImageParams() {
-        this.imageSize.displayName = this.imageSizeName;
-        this.imageAlignment.displayIcon = this.imageAlignmentIcon;
+        const targetedImg = this.getTargetedImage();
+        Object.assign(this.imageSize, this.getImageSize(targetedImg));
+        this.imagePadding.value = this.getImagePadding(targetedImg);
+        this.imageAlignment.displayIcon = this.getImageAlignmentIcon(targetedImg);
     }
 
     setSelectionAroundImage(img) {
         const [anchorNode, anchorOffset, focusNode, focusOffset] = boundariesOut(img);
-        this.dependencies.selection.setSelection({
-            anchorNode,
-            anchorOffset,
-            focusNode,
-            focusOffset,
-        });
+        this.dependencies.selection.setSelection(
+            {
+                anchorNode,
+                anchorOffset,
+                focusNode,
+                focusOffset,
+            },
+            { normalize: false }
+        );
         this.dependencies.selection.focusEditable();
     }
 }

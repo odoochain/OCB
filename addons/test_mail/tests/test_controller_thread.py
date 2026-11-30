@@ -3,7 +3,7 @@ import base64
 import json
 
 from odoo.addons.mail.tests.common_controllers import MailControllerThreadCommon
-from odoo.tests import tagged
+from odoo.tests import JsonRpcException, tagged
 from odoo.tools import mute_logger
 
 
@@ -140,6 +140,24 @@ class TestMessageController(MailControllerThreadCommon):
             "'mail/message/post' does not create another user if there's already a user with matching email",
         )
 
+    @mute_logger("odoo.http")
+    def test_thread_partner_from_email_no_access(self):
+        self._authenticate_pseudo_user(self.user_employee)
+        self.make_jsonrpc_request("/mail/partner/from_email", {
+            "thread_model": self.test_public_record._name,
+            "thread_id": self.test_public_record.id,
+            "emails": ["readable@test.example.com"],
+        })
+        self.assertTrue(self.env["res.partner"].search([("email", "=", "readable@test.example.com")]))
+        admin_record = self.env["mail.test.access"].create({"name": "Admin only", "access": "admin"})
+        with self.assertRaisesRegex(JsonRpcException, "werkzeug.exceptions.NotFound"):
+            self.make_jsonrpc_request("/mail/partner/from_email", {
+                "thread_model": admin_record._name,
+                "thread_id": admin_record.id,
+                "emails": ["hidden@test.example.com"],
+            })
+        self.assertFalse(self.env["res.partner"].search([("email", "=", "hidden@test.example.com")]))
+
     def test_thread_post_archived_record(self):
         self.authenticate(self.user_employee.login, self.user_employee.login)
         archived_partner = self.env["res.partner"].create({"name": "partner", "active": False})
@@ -217,3 +235,22 @@ class TestMessageController(MailControllerThreadCommon):
         self.assertEqual(len(mail), 1)
         header = literal_eval(mail.headers)
         self.assertEqual(header.get('X-Msg-Cc-Add'), ','.join(partner_cc.mapped('email_formatted')))
+
+    def test_read_subscription_data_internal_subtypes(self):
+        self.authenticate(self.user_employee.login, self.user_employee.login)
+        subtype_internal = self.env.ref("mail.mt_note")
+        subtype_public = self.env.ref("mail.mt_comment")
+        for partner, internal_expected in (
+            (self.env["res.partner"].create({"name": "Customer"}), False),
+            (self.partner_portal, False),
+            (self.partner_employee, True),
+        ):
+            with self.subTest(partner=partner, internal_expected=internal_expected):
+                follower = self.env["mail.followers"].create({
+                    "partner_id": partner.id,
+                    "res_model": self.test_public_record._name,
+                    "res_id": self.test_public_record.id,
+                })
+                result = self.make_jsonrpc_request("/mail/read_subscription_data", {"follower_id": follower.id})
+                self.assertIn(subtype_public.id, result["subtype_ids"])
+                self.assertEqual(subtype_internal.id in result["subtype_ids"], internal_expected)

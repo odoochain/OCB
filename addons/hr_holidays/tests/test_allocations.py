@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 
 from freezegun import freeze_time
+from lxml import etree
 
 from odoo.exceptions import ValidationError
 from odoo.fields import Date, Datetime
@@ -102,6 +103,44 @@ class TestAllocations(TestHrHolidaysCommon):
         })
         allocation_wizard.action_generate_allocations()
 
+    def test_officer_own_allocation_request(self):
+        """ A time off officer can request an allocation for themselves: it waits for the approval of someone else. """
+        self.work_entry_type.allocation_validation_type = 'hr'
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hruser).create({
+            'employee_id': self.employee_hruser_id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'number_of_days': 2,
+        })
+        self.assertEqual(allocation.state, 'confirm')
+
+    def test_allocation_validated_notification(self):
+        """ The employee is only notified of the approval of the allocations they requested themselves. """
+        self.work_entry_type.allocation_validation_type = 'hr'
+        subtype = self.env.ref('hr_holidays.mt_leave_allocation')
+        partner = self.employee_emp.work_contact_id
+
+        def approval_notifications(allocation):
+            self.env.cr.precommit.run()
+            return allocation.message_ids.filtered(lambda m: m.subtype_id == subtype and partner in m.partner_ids)
+
+        given_allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager).create({
+            'employee_id': self.employee_emp_id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'number_of_days': 2,
+        })
+        self.assertEqual(given_allocation.state, 'validate')
+        self.assertFalse(approval_notifications(given_allocation), "An allocation given by the HR is not notified")
+
+        requested_allocation = self.env['hr.leave.allocation'].with_user(self.user_employee).create({
+            'employee_id': self.employee_emp_id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'number_of_days': 2,
+        })
+        self.env.cr.precommit.run()
+        requested_allocation.with_user(self.user_hrmanager).action_approve()
+        self.assertEqual(requested_allocation.state, 'validate')
+        self.assertTrue(approval_notifications(requested_allocation), "The approval of a requested allocation is notified")
+
     def test_allocation_request_day(self):
         self.work_entry_type.write({
             'name': 'Custom Time Off Test',
@@ -118,6 +157,32 @@ class TestAllocations(TestHrHolidaysCommon):
             employee_allocation = allocation.save()
 
         self.assertEqual(employee_allocation.name, "Custom Time Off Test (10.0 day(s))")
+
+    def test_allocation_request_default_work_entry_type(self):
+        company = self.add_company('base.test_company_template2', {'name': 'Antarctic Company', 'country_id': self.env.ref('base.aq').id})
+        employee = self.env['hr.employee'].create({'name': 'Penguin', 'company_id': company.id})
+        legal, requestable = self.env['hr.work.entry.type'].create([{
+            'name': name,
+            'code': name,
+            'count_as': 'absence',
+            'country_id': company.country_id.id,
+            'requires_allocation': True,
+            'employee_requests': employee_requests,
+            'allocation_validation_type': 'no_validation',
+            'sequence': sequence,
+        } for name, employee_requests, sequence in [('Legal Time Off', False, 1), ('Requestable Time Off', True, 2)]])
+        self.env['hr.leave.allocation'].create({
+            'employee_id': employee.id,
+            'work_entry_type_id': legal.id,
+            'number_of_days': 10,
+            'date_from': date(date.today().year, 1, 1),
+        }).action_approve()
+
+        Allocation = self.env['hr.leave.allocation'].with_context(default_employee_id=employee.id)
+        self.assertEqual(Allocation.default_get(['employee_id', 'work_entry_type_id'])['work_entry_type_id'], legal.id)
+        # an allocation requested by the employee is of a time type they can request
+        employee_request_defaults = Allocation.with_context(is_employee_allocation=True).default_get(['employee_id', 'work_entry_type_id'])
+        self.assertEqual(employee_request_defaults['work_entry_type_id'], requestable.id)
 
     def test_allocation_request_half_days(self):
         self.work_entry_type.write({
@@ -177,6 +242,42 @@ class TestAllocations(TestHrHolidaysCommon):
 
         self.assertEqual(employee_allocation.number_of_hours, 10)
         self.assertEqual(employee_emp_allocation.number_of_hours, 10)
+
+    def test_allocation_hours_0_hour_calendar(self):
+        self.work_entry_type.request_unit = 'hour'
+        self.work_entry_type.unit_of_measure = 'hour'
+        calendar_8h = self.employee_emp.resource_calendar_id
+        self.employee.resource_calendar_id = self.env['resource.calendar'].create({
+            'name': 'Calendar - 0H',
+            'company_id': self.company.id,
+            'calendar_type': 'fixed',
+            'days_per_week': 5,
+            'hours_per_day': 0,
+        })
+        self.assertEqual(self.employee.resource_calendar_id.hours_per_day, 0.0)
+        self.assertEqual(calendar_8h.hours_per_day, 8.0)
+
+        self.env['hr.leave.allocation.generate.multi.wizard'].create({
+            'name': 'Hours Allocation',
+            'employee_ids': [(4, self.employee.id), (4, self.employee_emp.id)],
+            'work_entry_type_id': self.work_entry_type.id,
+            'duration': 10,
+        }).action_generate_allocations()
+
+        employee_allocation = self.env['hr.leave.allocation'].search([
+            ('employee_id', '=', self.employee.id),
+        ])
+        employee_emp_allocation = self.env['hr.leave.allocation'].search([
+            ('employee_id', '=', self.employee_emp.id),
+        ])
+        self.assertEqual(employee_emp_allocation.number_of_hours, 10)
+
+        # Editing the hours and switching back to a working schedule must not divide by zero
+        employee_allocation.number_of_hours = 16
+        self.assertEqual(employee_allocation.number_of_days, 0)
+        self.employee.resource_calendar_id = calendar_8h
+        employee_allocation.number_of_hours = 16
+        self.assertEqual(employee_allocation.number_of_days, 2)
 
     def test_allocation_hours_recompute_on_schedule_change(self):
         self.work_entry_type.request_unit = 'hour'
@@ -300,11 +401,20 @@ class TestAllocations(TestHrHolidaysCommon):
         shown correctly in the dropdown menu or not
         :return:
         """
+        self.employee.company_id.country_id = self.env.ref('base.us')
         self.env.user.write({
             'company_ids': [(4, self.employee.company_id.id)]
         })
 
-        work_entry_type = self.env.ref('hr_work_entry.generic_work_entry_type_compensatory')
+        work_entry_type = self.env['hr.work.entry.type'].create({
+            'name': 'Compensatory Time Off',
+            'code': 'LEAVE105',
+            'count_as': 'absence',
+            'requires_allocation': True,
+            'country_id': self.employee.company_id.country_id.id,
+            'request_unit': 'day',
+            'unit_of_measure': 'day',
+        })
         self.env['hr.leave.allocation'].create({
             'name': 'Alloc',
             'employee_id': self.employee.id,
@@ -325,17 +435,19 @@ class TestAllocations(TestHrHolidaysCommon):
 
         # _compute_leaves depends on the context that is getting cleared
         self.env['hr.work.entry.type'].invalidate_model(['max_leaves', 'leaves_taken', 'virtual_remaining_leaves'])
-        result = self.env['hr.work.entry.type'].with_company(self.employee.company_id).with_context(
+        work_entry_type = work_entry_type.with_company(self.employee.company_id).with_context(
             employee_id=self.employee.id,
             leave_date_from='2024-08-18 06:00:00',  # for _compute_leaves
             default_date_from='2024-08-18 06:00:00',
             default_date_to='2024-08-18 15:00:00'
-        ).name_search(domain=[['id', '=', work_entry_type.id]])
+        )
+        result = work_entry_type.name_search(domain=[['id', '=', work_entry_type.id]])
         display_country_name = not bool(self.env.companies and len(self.env.companies.mapped('country_id')) == 1)
         if display_country_name:
-            self.assertEqual(result[0][1], 'Compensatory Time Off (9 remaining out of 9 days) (Generic)')
+            self.assertEqual(result[0][1], 'Compensatory Time Off (Generic)')
         else:
-            self.assertEqual(result[0][1], 'Compensatory Time Off (9 remaining out of 9 days)')
+            self.assertEqual(result[0][1], 'Compensatory Time Off')
+        self.assertEqual(work_entry_type.remaining_leaves_label, '9 days left')
 
     def test_allocation_hourly_work_entry_type(self):
         """
@@ -384,7 +496,15 @@ class TestAllocations(TestHrHolidaysCommon):
         """
             This test makes sure that the time off balance showed on the time off management kanban card is correct
         """
-        work_entry_type = self.env.ref('hr_work_entry.generic_work_entry_type_compensatory')
+        work_entry_type = self.env['hr.work.entry.type'].create({
+            'name': 'Compensatory Time Off',
+            'code': 'LEAVE105',
+            'count_as': 'absence',
+            'requires_allocation': True,
+            'country_id': self.employee.company_id.country_id.id or self.env.ref('base.us').id,
+            'request_unit': 'day',
+            'unit_of_measure': 'day',
+        })
 
         self.env['hr.leave.allocation'].sudo().create({
             'name': 'Alloc',
@@ -500,12 +620,12 @@ class TestAllocations(TestHrHolidaysCommon):
         leave = self.env['hr.leave'].with_context(skip_allocation_check=True).create({
             'employee_id': self.employee.id,
             'work_entry_type_id': self.work_entry_type_diff_gran.id,
-            'request_date_from': date(2026, 10, 31),
-            'request_date_to': date(2026, 10, 31),
+            'request_date_from': date(2026, 10, 29),
+            'request_date_to': date(2026, 10, 30),
         })
-        self.assertEqual(leave.work_entry_type_request_unit, 'day')  # leave request is for 1 day -> 8 hours -> remining 0.5
-        self.assertEqual(leave.number_of_hours, 8)
-        self.assertEqual(leave.allocation_display_warning, "Only 0.5 hour(s) available")
+        self.assertEqual(leave.work_entry_type_request_unit, 'day')  # leave request is for 2 days -> 16 hours > 8.5 hours
+        self.assertEqual(leave.number_of_hours, 16)
+        self.assertEqual(leave.allocation_display_warning, "Only 8.5 hour(s) available")
 
     def test_leave_allocation_by_removing_employee(self):
         """
@@ -775,3 +895,72 @@ class TestAllocations(TestHrHolidaysCommon):
             self.assertEqual(pending_leave.state, 'confirm')
             with self.assertRaises(ValidationError):
                 allocation.write({'date_to': date(2024, 1, 11)})
+
+    @freeze_time('2024-01-05')
+    def test_employee_form_time_off_not_defined(self):
+        """ The employee form shows a red "Not defined" Time Off button when the employee has no
+            currently valid allocation; an accrual allocation that has not accrued anything yet
+            is an allocation (no red button). """
+        arch = etree.fromstring(self.env['hr.employee'].get_views([(False, 'form')])['views']['form']['arch'])
+        not_defined_button = arch.xpath("//button[@name='action_time_off_dashboard'][.//span[text()='Not defined']]")
+        self.assertEqual(len(not_defined_button), 1)
+        # based on the number of valid allocations, not on the number of allocated days
+        self.assertIn('allocations_count', not_defined_button[0].get('invisible'))
+
+        self.assertEqual(self.employee.allocations_count, 0)
+        self.assertEqual(self.employee.allocation_display, '0')
+
+        accrual_plan = self.env['hr.leave.accrual.plan'].with_context(tracking_disable=True).create({
+            'name': 'Monthly Accrual Plan',
+            'work_entry_type_id': self.work_entry_type_paid.id,
+            'accrued_gain_time': 'end',
+            'level_ids': [(0, 0, {
+                'added_value': 1,
+                'added_value_type': 'day',
+                'frequency': 'monthly',
+            })],
+        })
+        self._create_validated_allocation(
+            self.work_entry_type_paid, self.employee, date(2024, 1, 1), accrual_plan=accrual_plan, days=0,
+        )
+        self.employee.invalidate_recordset(['allocations_count', 'allocation_display'])
+        self.assertEqual(self.employee.allocation_display, '0', "nothing accrued yet")
+        self.assertEqual(self.employee.allocations_count, 1, "but the employee has an allocation")
+
+    @freeze_time('2026-03-02')
+    def test_leave_form_keeps_time_type_on_employee_change(self):
+        """ Changing the employee of a request keeps its time type, even without allocation:
+            the warning shows the balance and the save check refuses the request. """
+        self._create_validated_allocation(self.work_entry_type, self.employee, date(2026, 1, 1), days=5)
+        other_employee = self.env['hr.employee'].create({
+            'name': 'Employee Without Allocation',
+            'company_id': self.company.id,
+        })
+        leave_form = Form(self.env['hr.leave'])
+        leave_form.employee_id = self.employee
+        leave_form.work_entry_type_id = self.work_entry_type
+        leave_form.request_date_from = date(2026, 3, 2)
+        leave_form.request_date_to = date(2026, 3, 3)
+        self.assertFalse(leave_form.allocation_display_warning)
+        leave_form.employee_id = other_employee
+        self.assertEqual(leave_form.work_entry_type_id, self.work_entry_type)
+        self.assertEqual(leave_form.allocation_display_warning, "Only 0.0 day(s) available")
+        with self.assertRaises(ValidationError):
+            leave_form.save()
+
+    @freeze_time('2026-03-02')
+    def test_time_type_balance_ignores_edited_leave(self):
+        """ The balance shown in the time type dropdown of a saved request does not count the
+            request itself (``ignored_leave_ids`` in the field context). """
+        self._create_validated_allocation(self.work_entry_type, self.employee, date(2026, 1, 1), days=2)
+        leave = self.env['hr.leave'].create({
+            'employee_id': self.employee.id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'request_date_from': date(2026, 3, 2),
+            'request_date_to': date(2026, 3, 3),
+        })
+        context = {'employee_id': self.employee.id, 'leave_date_from': '2026-03-02'}
+        self.assertEqual(self.work_entry_type.with_context(context).virtual_remaining_leaves, 0)
+        self.assertEqual(
+            self.work_entry_type.with_context(context, ignored_leave_ids=leave.ids).virtual_remaining_leaves, 2)
+        self.assertFalse(leave.allocation_display_warning)

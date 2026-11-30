@@ -95,6 +95,22 @@ class TestHrWorkEntryType(TestHrHolidaysCommon):
                 'unit_of_measure': 'day',
             })
 
+    def test_a_country_that_ships_no_type_takes_the_countryless_ones(self):
+        country, empty_country = self.env['res.country'].create([
+            {'name': 'Typed Country', 'code': 'Q1'},
+            {'name': 'Untyped Country', 'code': 'Q2'},
+        ])
+        country_type = self.env['hr.work.entry.type'].create({
+            'name': 'Country Leave', 'code': 'COUNTRYTEST', 'country_id': country.id,
+        })
+        countryless_types = self.env['hr.work.entry.type'].search([('country_id', '=', False)])
+
+        types_by_country = self.env['hr.work.entry.type']._get_types_by_country(country | empty_country)
+
+        self.assertEqual(types_by_country[country], country_type)
+        self.assertEqual(types_by_country[empty_country], countryless_types)
+        self.assertEqual(types_by_country[self.env['res.country']], countryless_types)
+
     def test_users_tz_shift_back(self):
         """This test follows closely related bug report and simulates its situation.
         We're located in Saipan (GMT+10) and we allocate some employee a leave from 19Aug-20Aug.
@@ -130,6 +146,36 @@ class TestHrWorkEntryType(TestHrHolidaysCommon):
             ).search([('has_valid_allocation', '=', True)], limit=1)
 
         self.assertFalse(work_entry_types, "Got valid leaves outside vaild period")
+
+    def test_valid_allocations_are_approved(self):
+        """An allocation to approve does not make its type requestable"""
+        employee = self.env['hr.employee'].create({'name': 'Test Employee'})
+        work_entry_type = self.env['hr.work.entry.type'].create({
+            'name': 'Accrued Leave',
+            'code': 'Accrued Leave',
+            'requires_allocation': True,
+            'allocation_validation_type': 'hr',
+            'request_unit': 'day',
+            'unit_of_measure': 'day',
+        })
+        accrual_plan = self.env['hr.leave.accrual.plan'].create({
+            'name': 'Accrual Plan',
+            'work_entry_type_id': work_entry_type.id,
+        })
+        allocation = self.env['hr.leave.allocation'].with_context(allocation_skip_auto_approve=True).create({
+            'name': 'Accrual allocation',
+            'accrual_plan_id': accrual_plan.id,
+            'employee_id': employee.id,
+            'work_entry_type_id': work_entry_type.id,
+            'date_from': date(2024, 1, 1),
+            'number_of_days': 0,
+        })
+        self.assertEqual(allocation.state, 'confirm')
+        self.assertFalse(work_entry_type.get_work_entry_types_with_valid_allocations(
+            date(2024, 6, 3), date(2024, 6, 3), employee.id))
+        allocation.action_approve()
+        self.assertEqual(work_entry_type.get_work_entry_types_with_valid_allocations(
+            date(2024, 6, 3), date(2024, 6, 3), employee.id), work_entry_type)
 
     def test_calendar_duration_excluding_public_holidays(self):
         """Test calendar duration calculation excluding public holidays"""
@@ -190,6 +236,49 @@ class TestHrWorkEntryType(TestHrHolidaysCommon):
         days, hours = leave._get_durations()[leave.id]
         self.assertEqual(days, 7, "Duration should include all 7 days even with public holiday")
         self.assertEqual(hours, 56, "Duration should be 7 * 8 hours when including public holidays")
+
+    def test_calendar_duration_hours_public_holidays_and_weekend(self):
+        """Hourly 'calendar days' leaves count the weekend days around public holidays"""
+        calendar_work_entry_type = self.env['hr.work.entry.type'].create({
+            'name': 'Test Time Off (Hourly Calendar)',
+            'code': 'Test Time Off 7',
+            'requires_allocation': False,
+            'count_days_as': 'calendar',
+            'request_unit': 'hour',
+            'unit_of_measure': 'hour',
+        })
+        utc_employee, tokyo_employee = self.env['hr.employee'].create([{
+            'name': f'Employee {tz}',
+            'tz': tz,
+            'resource_calendar_id': self.company.resource_calendar_id.id,
+        } for tz in ('UTC', 'Asia/Tokyo')])
+        self.env['resource.calendar.leaves'].create({
+            'name': 'Public Holiday',
+            'date_from': datetime(2024, 5, 3, 0, 0, 0),  # Friday
+            'date_to': datetime(2024, 5, 3, 23, 59, 59),
+            'calendar_id': False,
+            'company_id': utc_employee.company_id.id,
+        })
+        # Thursday to Monday: the public holiday is not counted, Saturday and Sunday are
+        leave = self.env['hr.leave'].create({
+            'employee_id': utc_employee.id,
+            'work_entry_type_id': calendar_work_entry_type.id,
+            'request_date_from': date(2024, 5, 2),
+            'request_date_to': date(2024, 5, 6),
+            'request_hour_from': 8,
+            'request_hour_to': 17,
+        })
+        self.assertEqual(leave._get_durations()[leave.id], (4, 32))
+        # a Saturday morning starts on Friday in UTC
+        leave = self.env['hr.leave'].create({
+            'employee_id': tokyo_employee.id,
+            'work_entry_type_id': calendar_work_entry_type.id,
+            'request_date_from': date(2024, 5, 11),
+            'request_date_to': date(2024, 5, 11),
+            'request_hour_from': 8,
+            'request_hour_to': 12,
+        })
+        self.assertEqual(leave._get_durations()[leave.id], (0.5, 4))
 
     def test_calendar_duration_without_employee(self):
         """Duration of a 'calendar days' leave that has no employee yet
@@ -418,3 +507,17 @@ class TestHrWorkEntryType(TestHrHolidaysCommon):
         })
 
         self.assertEqual(leave._get_durations()[leave.id], (0.125, 3.0))
+
+    def test_group_time_off_wizard_time_types(self):
+        """ The group time off only proposes the time types selectable in time off, except to the
+        time off administrators """
+        not_selectable_type = self.env['hr.work.entry.type'].create({
+            'name': 'Not Selectable',
+            'code': 'Not Selectable',
+            'requires_allocation': False,
+            'time_off_selectable': False,
+            'country_id': self.env.company.country_id.id,
+        })
+        for user, expected in ((self.user_responsible, False), (self.user_hrmanager, True)):
+            wizard = self.env['hr.leave.generate.multi.wizard'].with_user(user).new({})
+            self.assertEqual(not_selectable_type in wizard.allowed_work_entry_type_ids._origin, expected)

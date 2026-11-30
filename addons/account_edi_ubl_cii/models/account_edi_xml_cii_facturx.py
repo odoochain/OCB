@@ -93,22 +93,14 @@ class AccountEdiXmlCii(models.AbstractModel):
         move_type_code = tree.find('.//{*}ExchangedDocument/{*}TypeCode')
         if move_type_code is None:
             return None, None
-        if move_type_code.text in ['381', '261']:
+        if move_type_code.text in ['381', '261', '503']:
             return 'refund', 1
-        if move_type_code.text in ['380', '389', '527']:
+        if move_type_code.text in ['380', '386', '389', '527']:
             amount_node = tree.find('.//{*}SpecifiedTradeSettlementHeaderMonetarySummation/{*}GrandTotalAmount')
             if amount_node is not None and float(amount_node.text) < 0:
                 return 'refund', -1
             return 'invoice', 1
         return None, None
-
-    def _import_invoice_ubl_cii(self, invoice, file_data, new=False):
-        """
-        :param account.move invoice:
-        """
-        if invoice.invoice_line_ids:
-            return invoice._reason_cannot_decode_has_invoice_lines()
-        return self._cii_import_invoice(invoice, file_data, new=new)
 
     def _import_prepare_missing_customer_create_values(self, collected_values):
         partner_create_values = super()._import_prepare_missing_customer_create_values(collected_values)

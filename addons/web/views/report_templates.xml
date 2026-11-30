@@ -275,7 +275,7 @@
                                 <span>Payment terms: 30 Days</span>
                             </p>
                             <p name="payment_communication">
-                                Payment Communication: <b><span>INV/2023/00003</span></b>
+                                Payment Reference: <b><span>INV/2023/00003</span></b>
                             </p>
                         </div>
                     </div>
@@ -339,7 +339,7 @@
             <t t-if="information_block">
                 <t t-set="colclass" t-value="'col-5' + ('' if custom_layout_address else ' offset-1')"/>
                 <t t-set="information_block_content">
-                    <div name="information_block" class="col-6">
+                    <div name="information_block" t-att-class="'col-6' + (' offset-1' if custom_layout_address else '')">
                         <t t-out="information_block or None">
                             <div class="bg-light border-1 rounded h-100 d-flex flex-column align-items-center justify-content-center p-4 opacity-75 text-muted text-center">
                                 <strong>Information block</strong>
@@ -530,7 +530,7 @@
     </template>
 
     <template id="external_layout_bubble">
-        <div t-attf-class="o_company_#{company.id}_layout header {{report_type == 'pdf' and 'pt-5'}}">
+        <div t-attf-class="o_company_#{company.id}_layout o_layout_bubble_header header {{report_type == 'pdf' and 'pt-5'}}">
             <svg xmlns="http://www.w3.org/2000/svg" t-attf-class="o_shape_bubble_1 z-n1 {{report_type == 'pdf' and 'position-fixed' or 'position-absolute'}}" width="1100" height="1100">
                 <circle cx="550" cy="550" r="550" t-att-fill="company.primary_color" fill-opacity=".1"/>
             </svg>
@@ -559,8 +559,8 @@
                         <td class="p-0">
                             <t t-call="web.address_layout" custom_layout_address="True"/>
                         </td>
-                        <td t-if="not information_block" class="align-bottom p-0 ps-2">
-                            <h2 class="mb-4 text-nowrap text-end" t-out="layout_document_title"/>
+                        <td t-if="not information_block" t-attf-class="align-bottom p-0 {{'ps-2' if address else ''}}">
+                            <h2 class="mb-3 text-nowrap text-end" t-out="layout_document_title"/>
                         </td>
                     </tr>
                     <tr t-if="information_block">
@@ -1013,8 +1013,22 @@
                             background-color: mix(white, <t t-out='secondary'/>, 92%);
                         }
 
-                        table:not(.o_ignore_layout_styling)::before {
-                            border-color: <t t-out='primary'/> !important;
+                        table:not(.o_ignore_layout_styling) {
+                            thead th, tbody:first-child tr:first-child td {
+                                border-top-color: <t t-out='primary'/>;
+                            }
+
+                            tbody:last-child tr:last-child td {
+                                border-bottom-color: <t t-out='primary'/>;
+                            }
+
+                            th:first-child, td:first-child {
+                                border-left-color: <t t-out='primary'/>;
+                            }
+
+                            th:last-child, td:last-child {
+                                border-right-color: <t t-out='primary'/>;
+                            }
                         }
 
                         thead th, #total .o_total td {

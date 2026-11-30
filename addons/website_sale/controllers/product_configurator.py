@@ -12,7 +12,7 @@ class WebsiteSaleProductConfiguratorController(SaleProductConfiguratorController
         type="jsonrpc",
         auth="public",
         website=True,
-        readonly=True,
+        replica=True,
     )
     def website_sale_product_configurator_get_values(self, *args, **kwargs):
         product_template_id = kwargs.get("product_template_id")
@@ -80,7 +80,7 @@ class WebsiteSaleProductConfiguratorController(SaleProductConfiguratorController
         auth="public",
         methods=["POST"],
         website=True,
-        readonly=True,
+        replica=True,
     )
     def website_sale_product_configurator_update_combination(self, *args, **kwargs):
         self._populate_currency_and_pricelist(kwargs)
@@ -91,7 +91,7 @@ class WebsiteSaleProductConfiguratorController(SaleProductConfiguratorController
         type="jsonrpc",
         auth="public",
         website=True,
-        readonly=True,
+        replica=True,
     )
     def website_sale_product_configurator_get_optional_products(self, *args, **kwargs):
         self._populate_currency_and_pricelist(kwargs)
@@ -128,6 +128,11 @@ class WebsiteSaleProductConfiguratorController(SaleProductConfiguratorController
                 'strikethrough_price': float,  # if there's a strikethrough_price to display.
             }
         """
+        if request.is_frontend and product_or_template.is_product_variant:
+            # Pricelist rules apply per cart line
+            kwargs["quantity"] = kwargs.get("quantity", 1.0) + request.cart._get_mergeable_line_qty(
+                product_or_template, uom or product_or_template._get_main_uom(), combination
+            )
         basic_product_information = super()._get_basic_product_information(
             product_or_template.with_context(display_default_code=not request.is_frontend),
             pricelist,

@@ -366,6 +366,7 @@ class TestSyncOdoo2Google(TestSyncOdoo2GoogleCommon):
 
     @patch_api
     def test_stop_synchronization(self):
+        self.env['res.users.settings']._find_or_create_for_user(self.env.user)
         self.env.user.stop_google_synchronization()
         self.assertTrue(self.env.user.google_synchronization_stopped, "The google synchronization flag should be switched on")
         self.assertFalse(self.env.user._sync_google_events(self.google_service), "The google synchronization should be stopped")
@@ -756,6 +757,28 @@ class TestSyncOdoo2Google(TestSyncOdoo2GoogleCommon):
         self.assertFalse(record.active, "Event must be archived in Odoo after unlinking it")
         self.assertTrue(record.need_sync, "Sync variable must be true for updating event in Google when sync re-activates")
         self.assertGoogleEventNotDeleted()
+
+    @patch_api
+    def test_draft_event_synced_only_once_confirmed(self):
+        """ Draft events must not be sent to Google (attendees would be invited), neither
+        at creation nor by the synchronization cron. They must be inserted once confirmed. """
+        event = self.env['calendar.event'].create({
+            'name': "Draft Event",
+            'start': datetime(2020, 1, 15, 8, 0),
+            'stop': datetime(2020, 1, 15, 18, 0),
+            'partner_ids': [(4, self.partner_jean_luc.id)],
+            'is_draft': True,
+        })
+        self.assertGoogleEventNotInserted()
+        event._sync_odoo2google(self.google_service)
+        self.assertGoogleEventNotInserted()
+
+        event.action_confirm()
+        self.assertGoogleEventInserted({
+            'id': False,
+            'summary': 'Draft Event',
+            'attendees': [{'email': 'jean-luc@opoo.com', 'responseStatus': 'needsAction'}],
+        }, timeout=3)
 
     @patch_api
     def test_event_available_privacy(self):

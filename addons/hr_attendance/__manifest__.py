@@ -20,13 +20,13 @@ actions(Check in/Check out) performed by them.
         'data/hr_attendance_data.xml',
         'security/hr_attendance_security.xml',
         'views/hr_attendance_view.xml',
+        'views/hr_attendance_break_rule_views.xml',
         'views/hr_department_view.xml',
         'views/hr_employee_view.xml',
         'views/hr_employee_public_views.xml',
         'views/res_config_settings_views.xml',
         'views/hr_attendance_kiosk_templates.xml',
         'views/hr_version_views.xml',
-        'views/hr_contract_template_views.xml',
         'security/ir.access.csv',
     ],
     'demo': [
@@ -40,11 +40,32 @@ actions(Check in/Check out) performed by them.
         'web.assets_backend': [
             'hr_attendance/static/src/**/*.js',
             'hr_attendance/static/src/**/*.xml',
-            'hr_attendance/static/src/scss/views/*.scss',
             'hr_attendance/static/src/scss/views/*.css',
+            'hr_attendance/static/src/components/attendance_dashboard/*.css',
         ],
         'web.assets_unit_tests': [
             'hr_attendance/static/tests/*.test.js',
+        ],
+        'web.assets_tests': [
+            'hr_attendance/static/tests/tours/**/*',
+        ],
+        'hr_attendance._base_public_kiosk_assets': [
+            "hr_attendance/static/src/public_kiosk/**/*",
+            "hr_attendance/static/src/components/attendance_video_stream/**/*",
+            "hr_attendance/static/src/components/break_duration_dialog/**/*",
+            "hr_attendance/static/src/components/card_layout/**/*",
+            "hr_attendance/static/src/components/confirmation/**/*",
+            "hr_attendance/static/src/components/greetings/**/*",
+            "hr_attendance/static/src/components/hooks/use_camera.js",
+            "hr_attendance/static/src/components/kiosk_barcode/**/*",
+            "hr_attendance/static/src/components/manual_selection/**/*",
+            "hr_attendance/static/src/components/new_employee_dialog/**/*",
+            "hr_attendance/static/src/components/pin_code/**/*",
+            'hr_attendance/static/src/scss/kiosk/hr_attendance.css',
+            "barcodes/static/src/components/barcode_scanner.js",
+            "barcodes/static/src/components/barcode_scanner.xml",
+            "barcodes/static/src/components/barcode_scanner.css",
+            "barcodes/static/src/barcode_plugin.js",
         ],
         'hr_attendance.assets_public_attendance': [
             # Define attendance variables (takes priority)
@@ -67,20 +88,8 @@ actions(Check in/Check out) performed by them.
             ('include', 'web.icons_fonts'),
             ('include', 'web._assets_core'),
 
-            # Public Kiosk app and its components
-            "hr_attendance/static/src/public_kiosk/**/*",
-            "hr_attendance/static/src/components/attendance_video_stream/**/*",
-            "hr_attendance/static/src/components/break_duration_dialog/**/*",
-            "hr_attendance/static/src/components/card_layout/**/*",
-            "hr_attendance/static/src/components/confirmation/**/*",
-            "hr_attendance/static/src/components/greetings/**/*",
-            "hr_attendance/static/src/components/hooks/use_camera.js",
-            "hr_attendance/static/src/components/kiosk_barcode/**/*",
-            "hr_attendance/static/src/components/manual_selection/**/*",
-            "hr_attendance/static/src/components/new_employee_dialog/**/*",
-            "hr_attendance/static/src/components/pin_code/**/*",
-
-            'hr_attendance/static/src/scss/kiosk/hr_attendance.scss',
+            'hr_attendance/static/src/scss/kiosk/kiosk_root.css',
+            ('include', 'hr_attendance._base_public_kiosk_assets'),
             "web/static/src/views/fields/formatters.js",
 
             # document link
@@ -88,11 +97,6 @@ actions(Check in/Check out) performed by them.
             "web/static/src/views/widgets/standard_widget_props.js",
             "web/static/src/views/widgets/documentation_link/*",
 
-            # Barcode reader utils
-            "barcodes/static/src/components/barcode_scanner.js",
-            "barcodes/static/src/components/barcode_scanner.xml",
-            "barcodes/static/src/components/barcode_scanner.css",
-            "barcodes/static/src/barcode_plugin.js",
             ('after', 'hr_attendance/static/src/scss/kiosk/primary_variables.scss', 'hr_attendance/static/src/scss/css_variables.scss'),
 
         ],

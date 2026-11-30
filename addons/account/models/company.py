@@ -115,7 +115,7 @@ class ResCompany(models.Model):
     user_hard_lock_date = fields.Date(compute='_compute_user_hard_lock_date')
     transfer_account_id = fields.Many2one('account.account',
         check_company=True,
-        domain="[('reconcile', '=', True), ('account_type', '=', 'asset_current')]", string="Inter-Banks Transfer Account", help="Intermediary account used when moving money from a liquidity account to another")
+        domain=[('reconcile', '=', True), ('account_type', '=', 'asset_current')], string="Inter-Banks Transfer Account", help="Intermediary account used when moving money from a liquidity account to another")
     expects_chart_of_accounts = fields.Boolean(string='Expects a Chart of Accounts', default=True)
     chart_template = fields.Selection(selection='_chart_template_selection')
     bank_account_code_prefix = fields.Char(string='Prefix of the bank accounts')
@@ -138,12 +138,12 @@ class ResCompany(models.Model):
         comodel_name='account.account',
         string="Gain Exchange Rate Account",
         check_company=True,
-        domain="[('internal_group', '=', 'income')]")
+        domain=[('internal_group', '=', 'income')])
     expense_currency_exchange_account_id = fields.Many2one(
         comodel_name='account.account',
         string="Loss Exchange Rate Account",
         check_company=True,
-        domain="[('account_type', 'in', ('expense', 'expense_other'))]")
+        domain=[('account_type', 'in', ('expense', 'expense_other'))])
     anglo_saxon_accounting = fields.Boolean(string="Use anglo-saxon accounting")
     bank_journal_ids = fields.One2many('account.journal', 'company_id', domain=[('type', '=', 'bank')], string='Bank Journals')
     incoterm_id = fields.Many2one('account.incoterms', string='Default incoterm',
@@ -190,14 +190,14 @@ class ResCompany(models.Model):
     expense_accrual_account_id = fields.Many2one('account.account',
         help="Account used to move the period of an expense",
         check_company=True,
-        domain="[('internal_group', '=', 'liability'), ('account_type', 'not in', ('asset_receivable', 'liability_payable'))]")
+        ui_domain="[('internal_group', '=', 'liability'), ('account_type', 'not in', ('asset_receivable', 'liability_payable'))]")
     revenue_accrual_account_id = fields.Many2one('account.account',
         help="Account used to move the period of a revenue",
         check_company=True,
-        domain="[('internal_group', '=', 'asset'), ('account_type', 'not in', ('asset_receivable', 'liability_payable'))]")
+        ui_domain="[('internal_group', '=', 'asset'), ('account_type', 'not in', ('asset_receivable', 'liability_payable'))]")
     automatic_entry_default_journal_id = fields.Many2one(
         'account.journal',
-        domain="[('type', '=', 'general')]",
+        ui_domain="[('type', '=', 'general')]",
         check_company=True,
         help="Journal used by default for moving the period of an entry",
     )
@@ -269,7 +269,7 @@ class ResCompany(models.Model):
             ('out_and_in_invoices', 'Customer Invoices and Vendor Bills')],
         default='out_and_in_invoices',
     )
-    document_sequence_editable = fields.Boolean(string="Document's sequence editable")
+    document_sequence_editable = fields.Boolean(string="Editable Document Sequence")
     set_to_review_documents = fields.Boolean(string="Review data")
 
     # Separate account for allocation of discounts
@@ -437,10 +437,10 @@ class ResCompany(models.Model):
     def _compute_domestic_fiscal_position_id(self):
         for company in self:
             potential_domestic_fps = company.fiscal_position_ids.filtered_domain(
-            Domain('country_id', '=', company.country_id.id)
+            Domain('country_id', '=', company.account_fiscal_country_id.id)
             | Domain([
                     ('country_id', '=', False),
-                    ('country_group_id', 'in', company.country_id.country_group_ids.ids),
+                    ('country_group_id', 'in', company.account_fiscal_country_id.country_group_ids.ids),
                 ]),
             ).sorted(lambda x: x.country_id.id or float('inf')).sorted('sequence')
             company.domestic_fiscal_position_id = potential_domestic_fps[0] if potential_domestic_fps else False
@@ -451,6 +451,14 @@ class ResCompany(models.Model):
             company.account_fiscal_country_group_codes = (
                 company.account_fiscal_country_id.country_group_codes if company.account_fiscal_country_id else ['']
             )
+
+    @api.constrains('account_sale_tax_id', 'account_purchase_tax_id')
+    def _check_default_taxes_type(self):
+        for company in self:
+            if company.account_sale_tax_id and company.account_sale_tax_id.type_tax_use != 'sale':
+                raise ValidationError(_("Default Sale Tax must be a tax with 'Sales' type."))
+            if company.account_purchase_tax_id and company.account_purchase_tax_id.type_tax_use != 'purchase':
+                raise ValidationError(_("Default Purchase Tax must be a tax with 'Purchases' type."))
 
     @api.depends('fiscal_position_ids.foreign_vat')
     def _compute_multi_vat_foreign_country(self):
@@ -741,10 +749,12 @@ class ResCompany(models.Model):
                 self._get_unreconciled_statement_lines_domain(fiscal_lock_date)
             )
             if unreconciled_statement_lines:
-                error_msg = _("There are still unreconciled bank statement lines in the period you want to lock."
-                            "You should either reconcile or delete them.")
+                error_msg = self.env._(
+                    "There are still unreconciled bank transactions in the period you want to lock. "
+                    "You should either reconcile or delete them."
+                )
                 action_error = self._get_unreconciled_statement_lines_redirect_action(unreconciled_statement_lines)
-                raise RedirectWarning(error_msg, action_error, _('Show Unreconciled Bank Statement Line'))
+                raise RedirectWarning(error_msg, action_error, self.env._("Show Unreconciled Bank Transactions"))
 
     def _get_user_lock_date(self, soft_lock_date_field, ignore_exceptions=False):
         """Get the lock date called `soft_lock_date_field` for this company depending on the user.
@@ -887,6 +897,7 @@ class ResCompany(models.Model):
 
         if vals.get('fiscalyear_last_day') or vals.get('fiscalyear_last_month'):
             self.env.cr.cache.pop('cached_fiscalyears_by_company', None)
+            self.env.cr.cache.pop('res_currency_to_company_rates', None)
 
         # Reflect the change on accounts
         for company in self:
@@ -1277,15 +1288,15 @@ class ResCompany(models.Model):
 
     def action_close_stock_valuation(self, at_date=None, auto_post=False, raise_error_if_closed=True, include_accruals=False):
         self.ensure_one()
-        at_date = fields.Date.to_date(at_date) or fields.Date.context_today(self)
-        last_closing_date = self._get_last_closing_date()
-        if last_closing_date and at_date < fields.Date.to_date(last_closing_date):
+        at_date = fields.Date.to_date(at_date) or self._get_company_today()
+        last_closing_date = self._get_last_closing_move().date
+        if last_closing_date and at_date < last_closing_date:
             raise UserError(self.env._('It exists closing entries after the selected date. Cancel them before generate an entry prior to them'))
 
         accrual_moves = self.env['account.move']
         accrual_data = {}
         if include_accruals:
-            accrual_data = self._get_accrual_data(date=at_date)
+            accrual_data = self.with_context(tz=self._get_company_tz())._get_accrual_data(date=at_date)
             for vals in accrual_data.values():
                 accrual_moves |= vals['move']
 
@@ -1316,7 +1327,7 @@ class ResCompany(models.Model):
             }
             closing_move = self.env['account.move'].create(moves_vals)
             if auto_post:
-                closing_move._post()
+                closing_move.with_context(tz=self._get_company_tz())._post()
 
         list_view = self.env.ref('account.account_move_view_list_stock_closing', raise_if_not_found=False)
         return (closing_move | accrual_moves)._get_records_action(
@@ -1452,14 +1463,14 @@ class ResCompany(models.Model):
 
     @api.model
     def _cron_post_stock_valuation(self):
-        periods = ['daily']
-        if fields.Date.today() == fields.Date.today() + relativedelta(day=31):
-            periods.append('monthly')
         companies = self.env['res.company'].search([
-            ('inventory_period', 'in', periods),
+            ('inventory_period', 'in', ['daily', 'monthly']),
             ('inventory_valuation', '!=', 'real_time'),
         ])
         for company in companies:
+            today = company._get_company_today()
+            if company.inventory_period == 'monthly' and today != today + relativedelta(day=31):
+                continue
             company.action_close_stock_valuation(auto_post=True, raise_error_if_closed=False)
 
     def _get_inventory_valuation_products_domain(self):
@@ -1532,7 +1543,7 @@ class ResCompany(models.Model):
         """
         extra_balance = self._get_extra_balance(extra_aml_vals_list)
 
-        fiscal_year_date_from = self.compute_fiscalyear_dates(fields.Date.context_today(self))['date_from']
+        fiscal_year_date_from = self.compute_fiscalyear_dates(self._get_company_today())['date_from']
 
         amls_vals_list = []
         accounting_data_today = self.get_inventory_accounting_value()
@@ -1630,3 +1641,17 @@ class ResCompany(models.Model):
         if isinstance(value, datetime):
             return value
         return datetime.combine(value, time.max)
+
+    def _get_or_create_chart_template_record(self, model, xmlid, chart_template_data=None):
+        self.ensure_one()
+        ChartTemplate = self.env['account.chart.template'].with_company(self)
+        record = ChartTemplate.ref(xmlid, raise_if_not_found=False) or self.env[model]
+        if record or not self.chart_template:
+            return record
+        if not chart_template_data:
+            chart_template_data = ChartTemplate._get_chart_template_data(self.chart_template)
+        record_data = chart_template_data[model].get(xmlid)
+        if not record_data:
+            return record
+        created_records = ChartTemplate._load_data({model: {xmlid: record_data}}) or {}
+        return created_records.get(model) or self.env[model]

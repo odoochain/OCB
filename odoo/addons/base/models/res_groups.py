@@ -5,7 +5,7 @@ from collections import defaultdict
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 from odoo.fields import Command, Domain
-from odoo.tools import SetDefinitions
+from odoo.tools import SetDefinitions, SQL
 
 
 REGULAR_VALUE = object()
@@ -140,22 +140,43 @@ class ResGroups(models.Model):
                 # as 'group' does not imply any of the user type groups, no user
                 # with 'group' may end up having two disjoint groups
                 continue
-            domain = (
-                # user is active
-                Domain('active', '=', True)
-                # and user has 'group', and thus also has 'user_type_group'
-                & Domain('group_ids', 'in', group.all_implied_by_ids.ids)
-                # and user has another user type group
-                & Domain('group_ids', 'in', (user_type_groups - user_type_group).all_implied_by_ids.ids)
-            )
-            user = self.env['res.users'].search(domain, order='id', limit=1)
-            if user:
+
+            group_ids = group.all_implied_by_ids.ids
+            disjoint_group_ids = (user_type_groups - user_type_group).all_implied_by_ids.ids
+
+            user_ids = self.env.execute_query(SQL(
+                """
+                SELECT group_rel.uid
+                  FROM res_groups_users_rel AS group_rel
+                  JOIN res_groups_users_rel AS disjoint_rel
+                    ON disjoint_rel.uid = group_rel.uid
+                  JOIN res_users
+                    ON res_users.id = group_rel.uid
+                   AND res_users.active
+                 WHERE group_rel.gid = ANY(%s)
+                   AND disjoint_rel.gid = ANY(%s)
+                 LIMIT 1
+                """,
+                disjoint_group_ids,
+                group_ids,
+                to_flush=(
+                    self._fields['user_ids'],
+                    self.env['res.users']._fields['active'],
+                ),
+            ))
+            if user_ids:
+                user = self.env['res.users'].browse(user_ids[0][0])
                 disjoint_groups = user.all_group_ids & user_type_groups
                 raise ValidationError(self.env._(
                     "User %(user)s cannot be at the same time in exclusive groups %(groups)s.",
                     user=repr(user.name),
                     groups=", ".join(repr(g.display_name) for g in disjoint_groups),
                 ))
+
+    @api.constrains('user_ids')
+    def _check_at_least_one_administrator(self):
+        # same check as on res.users, when users are removed from the group side
+        self.env['res.users']._check_at_least_one_administrator()
 
     @api.ondelete(at_uninstall=False)
     def _unlink_except_settings_group(self):
@@ -228,12 +249,6 @@ class ResGroups(models.Model):
 
         internal_group_ids = self._get_internal_group_ids()
 
-        # invalidate caches before updating groups, since the recomputation of
-        # field 'share' depends on method has_group()
-        # DLE P139
-        if any(self._ids):
-            self.env['ir.access']._clear_caches()
-
         if 'user_ids' in vals:
             old_user_ids = {group.id: group.user_ids.ids for group in self.sudo()}
 
@@ -257,10 +272,15 @@ class ResGroups(models.Model):
                 old_group_ids[user_id] = (current_groups - changes['added']) | changes['removed']
             users._log_group_changes(vals, old_group_ids, self.ids)
 
-        # invalidate caches after the write (if not su) because we check access
-        # when writing
-        if any(self._ids) and not self.env.su:
-            self.env['ir.access']._clear_caches()
+        # Clear cached group memberships and permissions so later checks use the updated groups.
+        # Do this after `write`, since checking permission to write can fill these caches.
+        if any(self._ids):
+            # A user may no longer be allowed to read field values already in cache.
+            self.env.invalidate_all()
+            # Group changes can invalidate earlier decisions to allow or deny access to a record.
+            self.env.transaction.invalidate_access_cache()
+            # Cached group checks and access filters may now allow or deny the wrong records.
+            self.env.transaction.invalidate_ormcache()
 
         if self.env.context.get('apply_regular_group') is not REGULAR_VALUE:
             self._apply_group_regular()
@@ -281,13 +301,15 @@ class ResGroups(models.Model):
             self.env['res.users']._recompute_user_share()
         return res
 
-    def unlink(self):
+    @api.ondelete(at_uninstall=False)
+    def _unlink_recompute_user_share(self):
         internal_group_ids = self._get_internal_group_ids()
-        res = super().unlink()
-        self._apply_group_regular()
-        if internal_group_ids != self._get_internal_group_ids():
-            self.env['res.users']._recompute_user_share()
-        return res
+
+        def apply_groups():
+            self._apply_group_regular()
+            if internal_group_ids != self._get_internal_group_ids():
+                self.env['res.users']._recompute_user_share()
+        return apply_groups
 
     def _ensure_xml_id(self):
         """Return the groups external identifiers, creating the external identifier for groups missing one"""
@@ -432,6 +454,7 @@ class ResGroups(models.Model):
             'base.group_no_one',
             'base.group_multi_currency',
             'base.default_user_group',
+            'base.group_multi_company',
         )
 
     def _apply_group_regular(self):

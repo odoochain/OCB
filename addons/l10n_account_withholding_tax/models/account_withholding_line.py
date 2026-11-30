@@ -49,7 +49,7 @@ class AccountWithholdingLine(models.AbstractModel):
         check_company=True,
         required=True,
         index=True,
-        domain="[('type_tax_use', '=', type_tax_use), ('is_withholding_tax', '=', True)]",
+        ui_domain="[('type_tax_use', '=', type_tax_use), ('is_withholding_tax', '=', True)]",
     )
     withholding_sequence_id = fields.Many2one(related='tax_id.withholding_sequence_id')
     source_base_amount_currency = fields.Monetary(currency_field='source_currency_id')
@@ -275,13 +275,13 @@ class AccountWithholdingLine(models.AbstractModel):
         for sequence, lines in lines_per_sequence.items():
             if sequence:
                 for i, line in enumerate(lines):
-                    line.write({
+                    line.update({
                         'placeholder_value': sequence.get_next_char(sequence.number_next_actual + i),
                         'previous_placeholder_type': line.placeholder_type,
                     })
             else:
                 for line in lines:
-                    line.write({
+                    line.update({
                         'placeholder_value': None,
                         'previous_placeholder_type': line.placeholder_type,
                     })

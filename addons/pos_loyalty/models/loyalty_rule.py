@@ -1,5 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
+from datetime import datetime
+
 from odoo import api, fields, models
 from odoo.fields import Domain
 from odoo.tools import float_round
@@ -22,6 +24,21 @@ class LoyaltyRule(models.Model):
     @api.model
     def _load_pos_data_domain(self, data):
         return [('program_id', 'in', data['pos.config']._get_program_ids().ids)]
+
+    @api.model
+    def _read_pos_data_from_metadata(self, server_data, local_data, config_id):
+        # valid_product_ids is computed: products entering or leaving a rule do not change its write_date
+        cached_dates = [
+            date
+            for model in ('product.product', 'product.template')
+            for date in local_data['records'].get(model, {}).values()
+        ]
+        last_cached = cached_dates and datetime.fromtimestamp(max(cached_dates))
+        if not last_cached or self.env['product.product'].with_context(active_test=False).search_count([
+            '|', ('write_date', '>', last_cached), ('product_tmpl_id.write_date', '>', last_cached),
+        ], limit=1):
+            local_data = {**local_data, 'records': {**local_data['records'], self._name: {}}}
+        return super()._read_pos_data_from_metadata(server_data, local_data, config_id)
 
     @api.model
     def _load_pos_data_fields(self, config):
@@ -87,16 +104,17 @@ class LoyaltyRule(models.Model):
         self.ensure_one()
         if self.mode == 'with_code' and self.code not in (order.applied_codes or []):
             return False
+
+        if self.program_id.is_nominative and not order.partner_id:
+            return False
+
         qualifying = self._qualifying_lines(order, lines)
         if not qualifying:
             return False
         total_qty = sum(qualifying.mapped('qty'))
         if total_qty < self.minimum_qty:
             return False
-        if self.minimum_amount_tax_mode == 'incl':
-            amount = sum(qualifying.mapped('price_subtotal_incl'))
-        else:
-            amount = sum(qualifying.mapped('price_subtotal'))
+        amount = qualifying._get_loyalty_price(tax_included=self.minimum_amount_tax_mode == 'incl')
         if order.is_refund:
             amount = -amount
         return amount >= self.minimum_amount
@@ -107,7 +125,7 @@ class LoyaltyRule(models.Model):
         mirror of *static/src/app/models/loyalty_rule.js* LoyaltyRule.getPoints
         """
         self.ensure_one()
-        if not self.reward_point_amount or not self._is_fulfilled(order, lines):
+        if not self.reward_point_amount or not self._is_fulfilled(order, lines) or not order._is_program_pricelist_valid(self.program_id):
             return 0
 
         order_lines = order.lines if lines is None else lines
@@ -123,7 +141,7 @@ class LoyaltyRule(models.Model):
             money_lines = order_lines.filtered(
                 lambda l: self._counts_for_points(l) and self._in_domain(l) and not is_excluded_reward(l)
             )
-            money_amount = sum(money_lines.mapped('price_subtotal_incl'))
+            money_amount = money_lines._get_loyalty_price()
             # Only refunds to cards should reach this
             if order.is_refund:
                 money_amount = -money_amount

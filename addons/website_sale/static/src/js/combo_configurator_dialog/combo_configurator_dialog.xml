@@ -20,11 +20,11 @@
             <button
                 name="website_sale_combo_configurator_continue_button"
                 class="btn btn-primary w-100 w-lg-auto"
-                t-if="this.websiteSaleProps.isFrontend and !this.websiteSaleProps.options.isBuyNow"
+                t-if="this.websiteSaleProps.isFrontend and !this.websiteSaleProps.options?.isBuyNow"
                 t-on-click="() => this.confirm({goToCart: false})"
                 t-att-disabled="!this.areAllCombosSelected"
             >
-                <i class="oi me-2" data-icon="shopping_cart"/>
+                <i class="oi me-2" data-icon="shopping_cart" role="img" aria-hidden="true"/>
                 Add to Cart
             </button>
             <button
@@ -35,7 +35,7 @@
                 t-att-disabled="!this.areAllCombosSelected"
             >
                 Go to Checkout
-                <i class="oi ms-2" data-icon="keyboard_arrow_right"/>
+                <i class="oi ms-2" data-icon="keyboard_arrow_right" role="img" aria-hidden="true"/>
             </button>
         </button>
     </t>

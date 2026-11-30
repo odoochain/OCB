@@ -1034,8 +1034,8 @@ class Base_ImportImport(models.TransientModel):
                     }
         """
         mapping_suggestions = {}
-        mapping_records = self.env['base_import.mapping'].search_read([('res_model', '=', self.res_model)], ['column_name', 'field_name'])
-        mapping_fields = {rec['column_name']: rec['field_name'] for rec in mapping_records}
+        mapping_records = self.env['base_import.mapping'].search_fetch([('res_model', '=', self.res_model)], ['column_name', 'field_name'])
+        mapping_fields = {rec.column_name: rec.field_name for rec in mapping_records}
         for index, header in enumerate(headers):
             match_field = self._get_mapping_suggestion(header, fields_tree, header_types[(index, header)], mapping_fields)
             mapping_suggestions[(index, header)] = match_field or None
@@ -1247,15 +1247,12 @@ class Base_ImportImport(models.TransientModel):
                 translated_fields.add(field.split(LANGUAGE_SEPARATOR, 1)[0])
 
         for field in filter(None, fields):
-            match field.split(LANGUAGE_SEPARATOR, 1):
-                case [f]:
-                    if f not in translated_fields:
-                        basemap.setdefault(f, len(import_fields))
-                        import_fields.append(f)
-                case [f, _]:
-                    if f not in basemap:
-                        basemap[f] = len(import_fields)
-                        import_fields.append(f)
+            f = field.split(LANGUAGE_SEPARATOR, 1)[0]
+            if f in translated_fields and f in basemap:
+                # translated field already has its slot (all its columns merge into one dict)
+                continue
+            basemap.setdefault(f, len(import_fields))
+            import_fields.append(f)
 
         if not import_fields:
             raise ImportValidationError(_("You must configure at least one field to import"))
@@ -1403,8 +1400,8 @@ class Base_ImportImport(models.TransientModel):
                 index = import_fields.index(name)
                 self._parse_date_from_data(data, index, name, field['type'], options)
             # Check if the field is in import_field and is a relational (followed by /)
-            # Also verify that the field name exactly match the import_field at the correct level.
-            elif any(name + '/' in import_field and name == import_field.split('/')[prefix.count('/')] for import_field in import_fields):
+            # Also verify that an import_field starts with the full path of the field, at any level.
+            elif field.get('relation') and any(import_field.startswith(name + '/') for import_field in import_fields):
                 # Recursive call with the relational as new model and add the field name to the prefix
                 self._parse_import_data_recursive(field['relation'], name + '/', data, import_fields, options)
             elif field['type'] in ('float', 'monetary') and name in import_fields:
@@ -1583,8 +1580,8 @@ class Base_ImportImport(models.TransientModel):
                 name_create_enabled_fields=name_create_enabled_fields,
                 import_set_empty_fields=options.get('import_set_empty_fields', []),
                 import_skip_records=options.get('import_skip_records', []),
-                _import_limit=import_limit)
-            import_result = model.load(import_fields, merged_data)
+            )
+            import_result = model.load(import_fields, merged_data, limit=import_limit)
             _logger.info('done importing data into model: %s', model._name)
 
             import_savepoint.close(rollback=dryrun)

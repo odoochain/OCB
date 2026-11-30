@@ -172,7 +172,7 @@ class AccountMove(models.Model):
         compute='_compute_journal_id', inverse='_inverse_journal_id', store=True, readonly=False, precompute=True,
         required=True,
         check_company=True,
-        domain="[('id', 'in', suitable_journal_ids)]",
+        ui_domain="[('id', 'in', suitable_journal_ids)]",
     )
     journal_group_id = fields.Many2one(
         'account.journal.group',
@@ -231,7 +231,7 @@ class AccountMove(models.Model):
     # === Statement fields === #
     statement_line_id = fields.Many2one(
         comodel_name='account.bank.statement.line',
-        string="Statement Line",
+        string="Bank Transaction",
         copy=False,
         check_company=True,
         index='btree_not_null',
@@ -495,16 +495,6 @@ class AccountMove(models.Model):
         string="Display Link QR-code",
         compute='_compute_display_link_qr_code',
     )
-    qr_code_method = fields.Selection(
-        string="Payment QR-code", copy=False,
-        compute='_compute_qr_code_method',
-        store=True,
-        readonly=False,
-        selection=lambda self: self.env['res.partner.bank'].get_available_qr_methods_in_sequence(),
-        help="Type of QR-code to be generated for the payment of this invoice, "
-             "when printing it. If left blank, the first available and usable method "
-             "will be used.",
-    )
 
     # === Payment widget fields === #
     invoice_outstanding_credits_debits_widget = fields.Json(
@@ -647,6 +637,8 @@ class AccountMove(models.Model):
         store=True,
         readonly=False,
     )
+    unreconciled_paid_amount = fields.Monetary(currency_field='currency_id', compute='_compute_unreconciled_paid_amount')
+    amount_residual_after_payments = fields.Monetary(currency_field='currency_id', compute='_compute_amount_residual_after_payments')
 
     # === Reverse feature fields === #
     reversed_entry_id = fields.Many2one(
@@ -720,6 +712,7 @@ class AccountMove(models.Model):
     )
     import_source_attachment_id = fields.Many2one(
         comodel_name='ir.attachment',
+        index='btree_not_null',
         copy=False,
     )
     # Technical field used to fit the generic behavior in mail templates.
@@ -754,12 +747,6 @@ class AccountMove(models.Model):
         store=True, readonly=False, index=True,
     )
     sending_data = fields.Json(copy=False)
-    invoice_pdf_report_id = fields.Many2one(
-        comodel_name='ir.attachment',
-        string="PDF Attachment",
-        compute=lambda self: self._compute_linked_attachment_id('invoice_pdf_report_id', 'invoice_pdf_report_file'),
-        depends=['invoice_pdf_report_file']
-    )
     invoice_pdf_report_file = fields.Binary(
         attachment=True,
         string="PDF File",
@@ -830,7 +817,7 @@ class AccountMove(models.Model):
     # used in <account.journal>._query_has_sequence_holes
     _made_gaps = models.Index('(journal_id, state, payment_state, move_type, date) WHERE (made_sequence_gap IS TRUE)')
     _duplicate_bills_idx = models.Index("(ref) WHERE (move_type IN ('in_invoice', 'in_refund', 'in_receipt'))")
-    _account_move_sanitize_payment_ref_idx = models.Index("(regexp_replace(COALESCE(payment_reference, ''), '[^a-zA-Z0-9]', '', 'g'))")
+    _account_move_sanitize_payment_ref_idx = models.Index("(regexp_replace(COALESCE(payment_reference, ref, ''), '[^a-zA-Z0-9]', '', 'g'))")
 
     _check_document_tax_mode_set = models.Constraint(
         "check(move_type NOT IN ('out_invoice', 'out_refund', 'out_receipt', 'in_invoice', 'in_refund', 'in_receipt') OR document_tax_mode IS NOT NULL)",
@@ -840,11 +827,6 @@ class AccountMove(models.Model):
     # -------------------------------------------------------------------------
     # COMPUTE METHODS
     # -------------------------------------------------------------------------
-
-    @api.depends('commercial_partner_id', 'commercial_partner_id.qr_code_method')
-    def _compute_qr_code_method(self):
-        for move in self:
-            move.qr_code_method = move.with_company(move.company_id).commercial_partner_id.qr_code_method
 
     @api.depends('move_type', 'partner_id')
     def _compute_invoice_default_sale_person(self):
@@ -885,13 +867,17 @@ class AccountMove(models.Model):
             move.payment_reference = move._get_invoice_computed_reference()
         self._inverse_payment_reference()
 
-    @api.depends('payment_reference')
+    @api.depends('payment_reference', 'ref')
     def _compute_sanitize_payment_reference(self):
         for move in self:
-            move.sanitize_payment_reference = re.sub(r'[^a-zA-Z0-9]', '', move.payment_reference or '')
+            move.sanitize_payment_reference = re.sub(r'[^a-zA-Z0-9]', '', move.payment_reference or move.ref or '')
 
     def _compute_sql_sanitize_payment_reference(self, table):
-        return SQL("regexp_replace(COALESCE(%s, ''), '[^a-zA-Z0-9]', '', 'g')", table.payment_reference)
+        return SQL(
+            "regexp_replace(COALESCE(%(payment_ref)s, %(ref)s, ''), '[^a-zA-Z0-9]', '', 'g')",
+            payment_ref=table.payment_reference,
+            ref=table.ref,
+        )
 
     def _get_accounting_date_source(self):
         self.ensure_one()
@@ -987,8 +973,8 @@ class AccountMove(models.Model):
 
     @api.depends('company_id', 'invoice_filter_type_domain')
     def _compute_suitable_journal_ids(self):
-        for m in self:
-            m.suitable_journal_ids = self._get_suitable_journal_ids(m.move_type, m.company_id)
+        for (move_type, company), moves in self.grouped(lambda m: (m.move_type, m.company_id)).items():
+            moves.suitable_journal_ids = self._get_suitable_journal_ids(move_type, company)
 
     @api.depends('posted_before', 'state', 'journal_id', 'date', 'move_type', 'origin_payment_id')
     def _compute_name(self):
@@ -1058,8 +1044,8 @@ class AccountMove(models.Model):
             # set the tags as well, during the encoding. So, if no receivable/payable
             # line has been created yet, the invoice would be detected as always exigible,
             # and set the tags on some lines ; which would be wrong.
-            record.always_tax_exigible = not record.is_invoice(True) \
-                                         and not record._collect_tax_cash_basis_values()
+            record.always_tax_exigible = record.journal_id.type in ('bank', 'cash') \
+                                         or (not record.is_invoice(True) and not record._collect_tax_cash_basis_values())
 
     @api.depends('partner_id')
     def _compute_commercial_partner_id(self):
@@ -1160,6 +1146,10 @@ class AccountMove(models.Model):
         self.ensure_one()
         return self.invoice_date or fields.Date.context_today(self)
 
+    def _get_default_currency_rate_date(self):
+        self.ensure_one()
+        return self.invoice_date or self.create_date.date()
+
     def _get_expected_currency_rate_at(self, date):
         self.ensure_one()
         return self.env['res.currency']._get_conversion_rate(
@@ -1192,19 +1182,10 @@ class AccountMove(models.Model):
                 invoice.direction_sign = -1
 
     @api.depends(
-        'line_ids.matched_debit_ids.debit_move_id.move_id.origin_payment_id.is_matched',
-        'line_ids.matched_debit_ids.debit_move_id.move_id.line_ids.amount_residual',
-        'line_ids.matched_debit_ids.debit_move_id.move_id.line_ids.amount_residual_currency',
-        'line_ids.matched_credit_ids.credit_move_id.move_id.origin_payment_id.is_matched',
-        'line_ids.matched_credit_ids.credit_move_id.move_id.line_ids.amount_residual',
-        'line_ids.matched_credit_ids.credit_move_id.move_id.line_ids.amount_residual_currency',
         'line_ids.balance',
-        'line_ids.currency_id',
         'line_ids.amount_currency',
         'line_ids.amount_residual',
         'line_ids.amount_residual_currency',
-        'line_ids.payment_id.state',
-        'line_ids.full_reconcile_id',
         'tax_totals',
         'state')
     def _compute_amount(self):
@@ -1220,6 +1201,7 @@ class AccountMove(models.Model):
         for move in self:
             total_untaxed, total_untaxed_currency = 0.0, 0.0
             total_tax, total_tax_currency = 0.0, 0.0
+            total_residual, total_residual_currency = 0.0, 0.0
             total_reconciled, total_reconciled_currency = 0.0, 0.0
             total, total_currency = 0.0, 0.0
 
@@ -1239,7 +1221,9 @@ class AccountMove(models.Model):
                         total += line.balance
                         total_currency += line.amount_currency
                     elif line.display_type == 'payment_term':
-                        # Reconciled amount.
+                        # Residual and reconciled amounts.
+                        total_residual += line.amount_residual
+                        total_residual_currency += line.amount_residual_currency
                         total_reconciled += line.balance - line.amount_residual
                         total_reconciled_currency += line.amount_currency - line.amount_residual_currency
                 else:
@@ -1249,17 +1233,24 @@ class AccountMove(models.Model):
                         total_currency += line.amount_currency
 
             sign = move.direction_sign
-            tax_totals = move.tax_totals or {}
             move.amount_untaxed = sign * total_untaxed_currency
             move.amount_tax = sign * total_tax_currency
             move.amount_total = sign * total_currency
-            move.amount_residual = tax_totals.get('total_amount_currency', 0.0) + sign * total_reconciled_currency
             move.amount_untaxed_signed = -total_untaxed
             move.amount_untaxed_in_currency_signed = -total_untaxed_currency
             move.amount_tax_signed = -total_tax
             move.amount_total_signed = abs(total) if move.move_type == 'entry' else -total
-            move.amount_residual_signed = -sign * tax_totals.get('total_amount', 0.0) - total_reconciled
             move.amount_total_in_currency_signed = abs(move.amount_total) if move.move_type == 'entry' else -(sign * move.amount_total)
+            if move.state == 'draft':
+                # The payment term lines are only synchronized when saving: follow the lines being edited.
+                tax_totals = move.tax_totals or {}
+                move.amount_residual = tax_totals.get('total_amount_currency', 0.0) + sign * total_reconciled_currency
+                move.amount_residual_signed = -sign * tax_totals.get('total_amount', 0.0) - total_reconciled
+            else:
+                # The totals recomputed from the invoice lines may differ from the journal items (e.g. the tax
+                # rounding method changed after posting): the open balance of the payment term lines is the reference.
+                move.amount_residual = -sign * total_residual_currency
+                move.amount_residual_signed = total_residual
 
     @api.depends('amount_residual', 'move_type', 'state', 'company_id', 'reconciled_payment_ids.state')
     def _compute_payment_state(self):
@@ -1270,14 +1261,11 @@ class AccountMove(models.Model):
                 or (move.state == 'draft' and not currency.is_zero(move.amount_total))
             )
 
-        groups = self.grouped(lambda move:
-            'legacy' if move.payment_state == 'invoicing_legacy' else
-            'blocked' if move.payment_state == 'blocked' else
-            'invoices' if _invoice_qualifies(move) else
-            'unpaid'
+        _skipped, invoices, unpaid = self.partitioned(
+            lambda move: move.payment_state in ('invoicing_legacy', 'blocked'),
+            _invoice_qualifies,
         )
-        groups.get('unpaid', self.browse()).payment_state = 'not_paid'
-        invoices = groups.get('invoices', self.browse())
+        unpaid.payment_state = 'not_paid'
 
         stored_ids = tuple(invoices.ids)
         if stored_ids:
@@ -1483,7 +1471,7 @@ class AccountMove(models.Model):
         for move in self:
             move.show_journal = (
                 len(move.suitable_journal_ids) > 1
-                or move.journal_id and move.journal_id not in move.suitable_journal_ids
+                or move.journal_id and move.journal_id not in move.suitable_journal_ids._origin
             )
 
     @api.depends('reversal_move_ids')
@@ -1491,6 +1479,7 @@ class AccountMove(models.Model):
         for move in self:
             move.reversal_move_count = len(move.reversal_move_ids)
 
+    @api.depends('commercial_partner_id')
     def _compute_payments_widget_to_reconcile_info(self):
 
         for move in self:
@@ -1498,7 +1487,8 @@ class AccountMove(models.Model):
 
             if move.state not in {'draft', 'posted'} \
                     or move.payment_state not in ('not_paid', 'partial') \
-                    or not move.is_invoice(include_receipts=True):
+                    or not move.is_invoice(include_receipts=True) \
+                    or not move._origin:  # unsaved record: no move id to reconcile with
                 continue
 
             pay_term_lines = move.line_ids\
@@ -1517,7 +1507,7 @@ class AccountMove(models.Model):
             payments_widget_vals = {
                 'outstanding': True,
                 'content': [],
-                'move_id': move.id,
+                'move_id': move._origin.id,
                 'title': _('Outstanding credits') if move.is_inbound() else _('Outstanding debits')
             }
 
@@ -1598,6 +1588,10 @@ class AccountMove(models.Model):
             'ref': reconciliation_ref,
             # these are necessary for the views to change depending on the values
             'is_exchange': partial_info['is_exchange'],
+            # the invoicing users only manage the invoices and the payments, the other entries are part of the accounting
+            'can_open_move': self.env.user.has_group('account.group_account_readonly')
+                or bool(counterpart_line.move_id.origin_payment_id)
+                or counterpart_line.move_id.is_invoice(include_receipts=True),
             'amount_company_currency': formatLang(
                 self.env,
                 abs(counterpart_line.balance),
@@ -1611,6 +1605,7 @@ class AccountMove(models.Model):
         }
 
     @api.depends('move_type', 'line_ids.amount_residual')
+    @api.depends_context('uid')
     def _compute_payments_widget_reconciled_info(self):
         for move in self:
             payments_widget_vals = {
@@ -1871,15 +1866,16 @@ class AccountMove(models.Model):
         if self.id:
             # The move is stored so we can add the early payment discount lines directly to reduce the
             # tax amount without touching the untaxed amount.
-            epd_amls = self.line_ids.filtered(lambda line: line.display_type == 'epd')
+            epd_amls, cash_rounding_amls, non_deductible_amls, tax_amls, _other_amls = self.line_ids.partitioned(
+                lambda line: line.display_type == 'epd',
+                lambda line: line.display_type == 'rounding' and not line.tax_repartition_line_id,
+                lambda line: line.display_type in ('non_deductible_product', 'non_deductible_product_total'),
+                'tax_repartition_line_id',
+            )
             base_lines += [self._prepare_epd_base_line_for_taxes_computation(line) for line in epd_amls]
-            cash_rounding_amls = self.line_ids \
-                .filtered(lambda line: line.display_type == 'rounding' and not line.tax_repartition_line_id)
             base_lines += [self._prepare_cash_rounding_base_line_for_taxes_computation(line) for line in cash_rounding_amls]
-            non_deductible_base_lines = self.line_ids.filtered(lambda line: line.display_type in ('non_deductible_product', 'non_deductible_product_total'))
-            base_lines += [self._prepare_non_deductible_base_line_for_taxes_computation(line) for line in non_deductible_base_lines]
+            base_lines += [self._prepare_non_deductible_base_line_for_taxes_computation(line) for line in non_deductible_amls]
             AccountTax._add_tax_details_in_base_lines(base_lines, self.company_id)
-            tax_amls = self.line_ids.filtered('tax_repartition_line_id')
             tax_lines = [self._prepare_tax_line_for_taxes_computation(tax_line) for tax_line in tax_amls]
             if round_from_tax_lines == 'reapply_currency_rate':
                 for tax_line in tax_lines:
@@ -1893,6 +1889,9 @@ class AccountMove(models.Model):
             base_lines += self._prepare_non_deductible_base_lines_for_taxes_computation_from_base_lines(base_amls)
             AccountTax._add_tax_details_in_base_lines(base_lines, self.company_id)
             AccountTax._round_base_lines_tax_details(base_lines, self.company_id)
+
+        # todo: modify the _order in master
+        base_lines[:len(base_amls)] = sorted(base_lines[:len(base_amls)], key=lambda base_line: (base_line['record'].sequence, base_line['record']._origin.id))
         return base_lines, tax_lines
 
     @api.depends_context('lang')
@@ -1991,10 +1990,10 @@ class AccountMove(models.Model):
         for move in self:
             move.show_invoice_vendor_bill = move.state == 'draft' and move.move_type in ('in_invoice', 'in_refund')
 
-    @api.depends('partner_id', 'invoice_source_email', 'partner_id.display_name')
+    @api.depends('partner_id', 'invoice_source_email', 'partner_id.complete_name')
     def _compute_invoice_partner_display_info(self):
         for move in self:
-            vendor_display_name = move.partner_id.display_name
+            vendor_display_name = move.partner_id.with_context({'lang': self.env.lang}).display_name
             if not vendor_display_name:
                 if move.invoice_source_email:
                     vendor_display_name = _('@From: %(email)s', email=move.invoice_source_email)
@@ -2015,13 +2014,32 @@ class AccountMove(models.Model):
             else:
                 move.bank_partner_id = move.commercial_partner_id
 
-    @api.depends('date', 'line_ids.debit', 'line_ids.credit', 'line_ids.tax_line_id', 'line_ids.tax_ids', 'line_ids.tax_tag_ids',
+    @api.depends('date', 'taxable_supply_date', 'line_ids.debit', 'line_ids.credit', 'line_ids.tax_line_id', 'line_ids.tax_ids', 'line_ids.tax_tag_ids',
                  'invoice_line_ids.debit', 'invoice_line_ids.credit', 'invoice_line_ids.tax_line_id', 'invoice_line_ids.tax_ids', 'invoice_line_ids.tax_tag_ids')
     def _compute_tax_lock_date_message(self):
         for move in self:
-            accounting_date = move.date or fields.Date.context_today(move)
             affects_tax_report = move._affect_tax_report()
-            move.tax_lock_date_message = move._get_lock_date_message(accounting_date, affects_tax_report)
+            accounting_date = move.date or fields.Date.context_today(move)
+
+            if (
+                move.taxable_supply_date
+                and (tax_lock_dates := move._get_violated_lock_dates(move.taxable_supply_date, affects_tax_report))
+            ):
+                # Unlike the accounting date, the taxable supply date isn't moved out of a locked period on posting.
+                move.tax_lock_date_message = _(
+                    "The taxable supply date is set prior to: %(lock_date_info)s; posting will be refused.",
+                    lock_date_info=self.env['res.company']._format_lock_dates(tax_lock_dates),
+                )
+            elif lock_dates := move._get_violated_lock_dates(accounting_date, affects_tax_report):
+                posted_date = move._get_accounting_date(accounting_date, affects_tax_report, lock_dates=lock_dates)
+                move.tax_lock_date_message = _(
+                    "The date is being set prior to: %(lock_date_info)s. "
+                    "The Journal Entry will be accounted on %(invoice_date)s upon posting.",
+                    lock_date_info=self.env['res.company']._format_lock_dates(lock_dates),
+                    invoice_date=format_date(self.env, posted_date),
+                )
+            else:
+                move.tax_lock_date_message = False
 
     @api.depends('currency_id')
     def _compute_display_inactive_currency_warning(self):
@@ -2061,7 +2079,7 @@ class AccountMove(models.Model):
         for move in self.filtered(lambda move: move.is_invoice()):
             move.access_url = '/my/invoices/%s' % (move.id)
 
-    @api.depends('move_type', 'partner_id', 'partner_id.lang', 'company_id')
+    @api.depends('move_type', 'partner_id', 'company_id')
     def _compute_narration(self):
         use_invoice_terms = self.env['ir.config_parameter'].sudo().get_bool('account.use_invoice_terms')
         invoice_to_update_terms = self.filtered(lambda m: use_invoice_terms and m.is_sale_document(include_receipts=True))
@@ -2337,20 +2355,6 @@ class AccountMove(models.Model):
             if move.move_type.startswith('out_'):
                 move.invoice_incoterm_id = move.company_id.incoterm_id
 
-    def _compute_linked_attachment_id(self, attachment_field, binary_field):
-        """Helper to retreive Attachment from Binary fields
-        This is needed because fields.Many2one('ir.attachment') makes all
-        attachments available to the user.
-        """
-        attachments = self.env['ir.attachment'].search([
-            ('res_model', '=', self._name),
-            ('res_id', 'in', self.ids),
-            ('res_field', '=', binary_field)
-        ])
-        move_vals = {att.res_id: att for att in attachments}
-        for move in self:
-            move[attachment_field] = move_vals.get(move._origin.id, False)
-
     def _compute_incoterm_location(self):
         pass
 
@@ -2472,6 +2476,7 @@ class AccountMove(models.Model):
             move.alerts = move._get_alerts()
 
     @api.depends('line_ids.tax_ids')
+    @api.depends_context('lang')
     def _compute_taxes_legal_notes(self):
         for move in self:
             move.taxes_legal_notes = ''.join(
@@ -2490,16 +2495,15 @@ class AccountMove(models.Model):
         for move in self:
             move.display_send_button = move.is_sale_document() and move.state == 'posted'
 
-    @api.depends('is_being_sent', 'invoice_pdf_report_id')
+    @api.depends('is_being_sent', 'invoice_pdf_report_file')
     def _compute_highlight_send_button(self):
         for move in self:
-            move.highlight_send_button = not move.is_being_sent and not move.invoice_pdf_report_id
+            move.highlight_send_button = not move.is_being_sent and not move.invoice_pdf_report_file
 
     @api.depends('line_ids.matched_debit_ids', 'line_ids.matched_credit_ids', 'matched_payment_ids', 'matched_payment_ids.state')
     def _compute_reconciled_payment_ids(self):
         ''' Retrieve the payments reconciled to the invoices through the reconciliation (account.partial.reconcile) '''
         self.env['account.payment'].flush_model(fnames=['move_id'])
-        self.env['account.move'].flush_model(fnames=['move_type'])
         self.env['account.move.line'].flush_model(fnames=['move_id', 'account_id'])
         self.env['account.partial.reconcile'].flush_model(fnames=['debit_move_id', 'credit_move_id'])
         self.env['account.account'].flush_model(fnames=['account_type'])
@@ -2525,7 +2529,7 @@ class AccountMove(models.Model):
             WHERE account.account_type IN ('asset_receivable', 'liability_payable')
                 AND invoice.id IN %(invoice_ids)s
                 AND line.id != counterpart_line.id
-            GROUP BY invoice.id, invoice.move_type
+            GROUP BY invoice.id
             """,
             invoice_ids=tuple(self.ids),
         ))) if self.ids else {}
@@ -2563,6 +2567,78 @@ class AccountMove(models.Model):
             elif not move.document_tax_mode:
                 company = move.company_id or self.env.company
                 move.document_tax_mode = company.account_price_include
+
+    def _get_unreconciled_paid_payments(self):
+        return self.sudo().reconciled_payment_ids.filtered(
+            lambda p: not p.is_reconciled and not p.is_matched and p.state == 'paid'
+        )
+
+    @api.depends('reconciled_payment_ids',
+                 'reconciled_payment_ids.is_reconciled',
+                 'reconciled_payment_ids.is_matched',
+                 'reconciled_payment_ids.state',
+                 'reconciled_payment_ids.amount',
+                 'reconciled_payment_ids.currency_id',
+                 'reconciled_payment_ids.date',
+                 'currency_id',
+                 'company_id')
+    def _compute_unreconciled_paid_amount(self):
+        for record in self:
+            record.unreconciled_paid_amount = sum(
+                payment.currency_id._convert(
+                    payment.amount,
+                    record.currency_id,
+                    record.company_id,
+                    payment.date
+                )
+                for payment in record._get_unreconciled_paid_payments()
+            )
+
+    def _get_amount_residual_with_epd(self, currency, date):
+        """ Amount left to pay when paying in `currency` on `date`, early payment discount included. """
+        self.ensure_one()
+        if not self._is_eligible_for_early_payment_discount(currency, date):
+            return self.amount_residual
+        term_lines = self.line_ids.filtered(lambda line: line.display_type == 'payment_term')
+        return -self.direction_sign * sum(term_lines.mapped('discount_amount_currency'))
+
+    @api.depends(
+        'amount_residual',
+        'unreconciled_paid_amount',
+        'invoice_payment_term_id.early_discount',
+        'line_ids.discount_date',
+        'line_ids.discount_amount_currency',
+        'reconciled_payment_ids.currency_id',
+    )
+    def _compute_amount_residual_after_payments(self):
+        """
+        Computes the amount due of the move, including registered payments.
+        This field takes into account the registered payments that are not yet
+        reconciled to compute what is left to pay, as the field 'amount_residual'
+        does not take into account the non-reconciled registered payments.
+        """
+        for record in self:
+            record.amount_residual_after_payments = max(
+                0.0,
+                record.amount_residual - record._get_unreconciled_payment_epd_discount() - record.unreconciled_paid_amount,
+            )
+
+    def _get_unreconciled_payment_epd_discount(self):
+        """
+        Early payment discount of the non-reconciled payments.
+        The discount holds only if a single payment, made before the discount deadline,
+        covers the discounted amount. A payment in several parts loses the discount.
+        """
+        self.ensure_one()
+        if not self.unreconciled_paid_amount:
+            return 0.0
+        payments = self._get_unreconciled_paid_payments()
+        if len(payments) != 1:
+            return 0.0
+        discounted = self._get_amount_residual_with_epd(payments.currency_id, payments.date)
+        if self.currency_id.compare_amounts(self.unreconciled_paid_amount, discounted) < 0:
+            return 0.0
+        return self.amount_residual - discounted
 
     @api.depends('currency_id', 'partner_id.category_id', 'preferred_payment_method_line_id')
     def _compute_invoice_cash_rounding_id(self):
@@ -2607,17 +2683,27 @@ class AccountMove(models.Model):
             if self.auto_post == 'at_date':
                 alerts['account_auto_post_at_date'] = {
                     'level': 'info',
-                    'message': _("This move is configured to be posted automatically at the accounting date: %s.", self.date),
+                    'message': self.env._(
+                        "This move is configured to be posted automatically at the accounting date: %(date)s.",
+                        date=format_date(self.env, self.date),
+                    ),
                 }
             if self.auto_post in ('yearly', 'quarterly', 'monthly'):
-                message = _(
-                    "%(auto_post_name)s auto-posting enabled. Next accounting date: %(move_date)s.",
-                    auto_post_name=self.auto_post,
-                    move_date=self.date,
+                auto_post_choices = dict(self._fields['auto_post']._description_selection(self.env))
+                translated_frequency = auto_post_choices.get(self.auto_post, self.auto_post)
+
+                message = self.env._(
+                    "Auto-posting enabled: %(auto_post_name)s. Next accounting date: %(move_date)s.",
+                    auto_post_name=translated_frequency,
+                    move_date=format_date(self.env, self.date),
                 )
+
                 if self.auto_post_until:
                     message += " "
-                    message += _("The recurrence will end on %s (included).", self.auto_post_until)
+                    message += self.env._(
+                        "The recurrence will end on %(date)s (included).",
+                        date=format_date(self.env, self.auto_post_until),
+                    )
                 alerts['account_auto_post_on_period'] = {
                     'level': 'info',
                     'message': message,
@@ -2664,8 +2750,8 @@ class AccountMove(models.Model):
     def _search_reconciled_payment_ids(self, operator, value):
         if operator not in ('in', '='):
             return NotImplemented
-        payment_ids = self.env['account.payment'].browse(value).reconciled_invoice_ids.ids
-        return [('id', 'in', payment_ids)]
+        payments = self.env['account.payment'].browse(value)
+        return [('id', 'in', (payments.reconciled_invoice_ids | payments.reconciled_bill_ids).ids)]
 
     # -------------------------------------------------------------------------
     # INVERSE METHODS
@@ -2893,6 +2979,15 @@ class AccountMove(models.Model):
         if not self.document_sequence_editable:
             self.name = False
             self._compute_name()
+
+    @api.onchange('document_tax_mode')
+    def _onchange_document_tax_mode(self):
+        for move in self:
+            # Managed here due to limitations of the account.move.line model in
+            # handling related fields: the lines being edited keep the mode of
+            # the previous value, so their totals are not recomputed.
+            for line in move.invoice_line_ids:
+                line.document_tax_mode = move.document_tax_mode
 
     @api.onchange('invoice_cash_rounding_id', 'tax_totals')
     def _onchange_ineffective_cash_rounding(self):
@@ -3990,12 +4085,20 @@ class AccountMove(models.Model):
 
         unmodifiable_fields = [
             'line_ids', 'invoice_line_ids',
-            'date', 'invoice_date',
+            'date', 'invoice_date', 'taxable_supply_date',
             'partner_id', 'fiscal_position_id',
             'invoice_payment_term_id',
             'currency_id',
             'invoice_cash_rounding_id',
         ]
+
+        moves_changing_date = moves_changing_taxable_supply_date = self.browse()
+        if 'date' in vals:
+            new_date = fields.Date.to_date(vals['date']) or False
+            moves_changing_date = self.filtered(lambda m: m.date != new_date)
+        if 'taxable_supply_date' in vals:
+            new_taxable_supply_date = fields.Date.to_date(vals['taxable_supply_date']) or False
+            moves_changing_taxable_supply_date = self.filtered(lambda m: m.taxable_supply_date != new_taxable_supply_date)
 
         is_user_able_to_review, _unused = self._get_review_state_access_groups()
         move_ids_review_done = []
@@ -4035,18 +4138,36 @@ class AccountMove(models.Model):
             ):
                 raise UserError(_('You cannot edit the journal of a journal entry with a sequence number assigned, unless the name is removed or set to "/". This might create a gap in the sequence.'))
 
-            # You can't change the date or name of a move being inside a locked period.
-            if move.state == "posted" and (
-                    ('name' in vals and move.name != vals['name'])
-                    or ('date' in vals and move.date != vals['date'])
-            ):
-                move._check_fiscal_lock_dates()
-                move.line_ids._check_tax_lock_date()
+            # Checking the fiscal and tax locks before allowing modifications to posted moves.
+            # This should mimic the checks performed after the write operation on posted moves.
+            if move.state == "posted":
+                check_fiscal_date = check_date = check_taxable_date = False
 
-            # You can't post subtract a move to a locked period.
-            if 'state' in vals and move.state == 'posted' and vals['state'] != 'posted':
-                move._check_fiscal_lock_dates()
-                move.line_ids._check_tax_lock_date()
+                # You can't change the name of a move being inside a locked period.
+                if 'name' in vals and move.name != vals['name']:
+                    check_fiscal_date = check_date = True
+
+                # You can't change the date of a move being inside a locked period.
+                if move in moves_changing_date:
+                    check_fiscal_date = True
+                    # The tax period of a move with a taxable supply date doesn't depend on its accounting date.
+                    if not move.taxable_supply_date:
+                        check_date = True
+
+                # You can't change the taxable supply date of a move being inside a locked period, nor set one on a move
+                # whose accounting date is.
+                if move in moves_changing_taxable_supply_date:
+                    check_taxable_date = True
+                    if not move.taxable_supply_date:
+                        check_date = True
+
+                # You can't un-post a move inside a locked period.
+                if 'state' in vals and move.state != vals['state']:
+                    check_fiscal_date = check_date = check_taxable_date = True
+
+                if check_fiscal_date:
+                    move._check_fiscal_lock_dates()
+                move.line_ids._check_tax_lock_dates(date=check_date, taxable_date=check_taxable_date)
 
             # Disallow modifying readonly fields on a posted move
             move_state = vals.get('state', move.state)
@@ -4086,12 +4207,36 @@ class AccountMove(models.Model):
                     draft_move.name = False
                     draft_move._compute_name()
 
-                # You can't change the date of a not-locked move to a locked period.
-                # You can't post a new journal entry inside a locked period.
-                if 'date' in vals or 'state' in vals:
-                    posted_move = self.filtered(lambda m: m.state == 'posted')
-                    posted_move._check_fiscal_lock_dates()
-                    posted_move.line_ids._check_tax_lock_date()
+                # Checking the fiscal and tax locks after modifications to posted moves.
+                # This should mimic the checks performed before the write operation on posted moves.
+                for move in self.filtered(lambda m: m.state == 'posted'):
+                    check_fiscal_date = check_date = check_taxable_date = False
+
+                    # You can't change the name of a move being inside a locked period.
+                    if 'name' in vals:
+                        check_fiscal_date = check_date = True
+
+                    # You can't post a move inside a locked period.
+                    if 'state' in vals:
+                        check_fiscal_date = check_date = check_taxable_date = True
+
+                    # You can't change the date of a move to a locked period.
+                    if move in moves_changing_date:
+                        # The tax period of a move with a taxable supply date doesn't depend on its accounting date.
+                        check_fiscal_date = True
+                        if not move.taxable_supply_date:
+                            check_date = True
+
+                    # You can't change the taxable supply date of a move to a locked period, nor remove it from a move
+                    # whose accounting date is.
+                    if move in moves_changing_taxable_supply_date:
+                        check_taxable_date = True
+                        if not move.taxable_supply_date:
+                            check_date = True
+
+                    if check_fiscal_date:
+                        move._check_fiscal_lock_dates()
+                    move.line_ids._check_tax_lock_dates(date=check_date, taxable_date=check_taxable_date)
 
                 if vals.get('state') == 'posted':
                     self.flush_recordset()  # Ensure that the name is correctly computed
@@ -4201,6 +4346,12 @@ class AccountMove(models.Model):
         if logger_message:
             _logger.info(logger_message)
         return res
+
+    def _flush(self):
+        if self._fields['move_type'] in self.env._field_dirty:
+            # `_flush` writes every dirty `move_type`, `_check_document_tax_mode_set` needs their tax mode computed first
+            self._recompute_model(['document_tax_mode'])
+        return super()._flush()
 
     @api.depends('partner_id', 'date', 'state', 'move_type')
     @api.depends_context('input_full_display_name')
@@ -4772,9 +4923,14 @@ class AccountMove(models.Model):
             ('journal_id', '=', journal.id),
             ('sequence_prefix', '=', last_move_in_chain.sequence_prefix),
         ]
+
+        sequence_number_reset = last_move_in_chain._deduce_sequence_number_reset(last_move_in_chain.name)
+        date_start, date_end, _, _ = last_move_in_chain._get_sequence_date_range(sequence_number_reset)
         last_move_hashed = self.env['account.move'].search_fetch([
             *common_domain,
             ('inalterable_hash', '!=', False),
+            ('date', '>=', date_start),
+            ('date', '<=', date_end),
         ], ['sequence_number', 'inalterable_hash'], order='sequence_number desc', limit=1)
 
         domain = self.env['account.move']._get_move_hash_domain([
@@ -4972,6 +5128,9 @@ class AccountMove(models.Model):
         if not self.invoice_payment_term_id and self.invoice_date_due:
             # no payment terms: maintain timedelta between due date and accounting date
             values.update({'invoice_date_due': values['date'] + (self.invoice_date_due - self.date)})
+        if self.is_sale_document(include_receipts=True) and self.ref:
+            values['ref'] = self.ref
+
         return values
 
     # -------------------------------------------------------------------------
@@ -5024,7 +5183,10 @@ class AccountMove(models.Model):
             new_lines.is_imported = True
             if not existing_lines:
                 try:
-                    self.with_context(default_move_type=self.move_type)._link_bill_origin_to_purchase_orders(timeout=4)
+                    self.with_context(
+                        default_move_type=self.move_type,
+                        invoice_origin_from_description=any(file_data.get('invoice_origin_from_description') for file_data in files_data),
+                    )._link_bill_origin_to_purchase_orders(timeout=4)
                 except (UserError, ValueError):
                     _logger.exception("Failed to link bill to purchase order")
 
@@ -5231,9 +5393,11 @@ class AccountMove(models.Model):
             return target[list(source).index(tax_rep)]
 
         company = self.company_id
-        payment_term_line = self.line_ids.filtered(lambda x: x.display_type == 'payment_term')
-        tax_lines = self.line_ids.filtered('tax_repartition_line_id')
-        invoice_lines = self.line_ids.filtered(lambda x: x.display_type == 'product')
+        payment_term_line, invoice_lines, tax_lines, _other_lines = self.line_ids.partitioned(
+            lambda x: x.display_type == 'payment_term',
+            lambda x: x.display_type == 'product',
+            'tax_repartition_line_id',
+        )
         payment_term = self.invoice_payment_term_id
         early_pay_discount_computation = payment_term.early_pay_discount_computation
         discount_percentage = payment_term.discount_percentage
@@ -5259,6 +5423,9 @@ class AccountMove(models.Model):
             {
                 **self._prepare_product_base_line_for_taxes_computation(line),
                 'is_refund': True,
+                'manual_total_excluded_currency': None,
+                'manual_total_excluded': None,
+                'manual_tax_amounts': {},
             }
             for line in invoice_lines
         ]
@@ -5275,6 +5442,8 @@ class AccountMove(models.Model):
             cash_discount_account = company.account_journal_early_pay_discount_loss_account_id
         else:
             cash_discount_account = company.account_journal_early_pay_discount_gain_account_id
+
+        cash_discount_account = self.fiscal_position_id.map_account(cash_discount_account)
 
         epd_analytic_distribution = self.env['account.analytic.distribution.model']._get_distribution({
             'account_prefix': cash_discount_account.code,
@@ -5708,9 +5877,10 @@ class AccountMove(models.Model):
         ])
         self.env['account.move.line'].flush_model(['move_id', 'company_currency_id'])
 
-        rows = self.env.execute_query_dict(
-            SQL(" UNION ALL ").join(queries)
-        )
+        rows = self.env.execute_query_dict(SQL(
+            "%s ORDER BY aml_id, partial_id",
+            SQL(" UNION ALL ").join(queries),
+        ))
 
         aml_ids = set()
         currency_ids = set()
@@ -5740,11 +5910,10 @@ class AccountMove(models.Model):
                 row['amount'] = row['part_amount']
                 row['currency'] = currency_ids_mapping[row['part_company_currency_id']]
 
-        return [
-            row
-            for row in rows
-            if row['is_exchange'] or not row['is_caba']
-        ]
+        return sorted(
+            (row for row in rows if row['is_exchange'] or not row['is_caba']),
+            key=lambda row: (row['aml'].date, row['aml'].id),
+        )
 
     def _get_reconciled_invoices_partials(self):
         ''' Helper to retrieve the details about reconciled invoices.
@@ -5779,6 +5948,8 @@ class AccountMove(models.Model):
             cash_discount_account = self.company_id.account_journal_early_pay_discount_loss_account_id
         else:
             cash_discount_account = self.company_id.account_journal_early_pay_discount_gain_account_id
+
+        cash_discount_account = self.fiscal_position_id.map_account(cash_discount_account)
         return payment_term_line, cash_discount_account
 
     def _is_early_payment_discount_applied(self, payment_move, amount, payment_term_line, cash_discount_account):
@@ -5904,11 +6075,17 @@ class AccountMove(models.Model):
                 skip_invoice_sync=move.move_type == 'entry',
             ).copy(default_values)
 
+        reversed_storno = {
+            reverse_line: not line.is_storno
+            for move, reverse_move in zip(self, reverse_moves)
+            if move.move_type == 'entry' and move.company_id.account_storno
+            for line, reverse_line in zip(move.line_ids, reverse_move.line_ids, strict=True)
+        }
         reverse_moves.with_context(skip_invoice_sync=cancel).write({'line_ids': [
             Command.update(line.id, {
                 'balance': -line.balance,
                 'amount_currency': -line.amount_currency,
-                **({'is_storno': not line.is_storno} if line.company_id.account_storno else {}),
+                **({'is_storno': reversed_storno[line]} if line in reversed_storno else {}),
             })
             for line in reverse_moves.line_ids
             if line.move_id.move_type == 'entry' or line.display_type == 'cogs'
@@ -5939,19 +6116,24 @@ class AccountMove(models.Model):
     def _is_protected_by_audit_trail(self):
         return any(move.posted_before and move.company_id.restrictive_audit_trail for move in self)
 
+    @api.model
+    def _get_active_accrual_domain(self, date):
+        """ Returns the domain of active accrual entries which is of state posted and as of `date`
+        and its reversal is not yet posted or its planned posted date is not reached yet.
+        """
+        return Domain([
+            ('state', '=', 'posted'),
+            ('date', '<=', date),
+            ('reversal_move_ids', 'not any', [('state', '!=', 'cancel'), ('date', '<=', date)]),
+        ])
+
     def _unlink_or_reverse(self, default_values_list=None):
         if not self:
             return
-        to_unlink = self.env['account.move']
-        to_cancel = self.env['account.move']
-        to_reverse = self.env['account.move']
-        for move in self:
-            if not move._can_be_unlinked():
-                to_reverse += move
-            elif move._is_protected_by_audit_trail():
-                to_cancel += move
-            else:
-                to_unlink += move
+        to_reverse, to_cancel, to_unlink = self.partitioned(
+            lambda move: not move._can_be_unlinked(),
+            lambda move: move._is_protected_by_audit_trail(),
+        )
         to_unlink.filtered(lambda m: m.state in ('posted', 'cancel')).button_draft()
         to_unlink.filtered(lambda m: m.state == 'draft').unlink()
         to_cancel.filtered(lambda m: m.state != 'cancel').button_cancel()
@@ -6023,14 +6205,29 @@ class AccountMove(models.Model):
     def _get_cogs_lines_vals(self):
         """Prepare the COGS journal items (account.move.line) for a customer invoice: one line
         crediting the stock valuation account and one line debiting the expense account, for
-        each invoice line whose product is valued in real time.
+        each invoice line whose product is valued in real time. Lines already booked by a
+        previous call (e.g. a revaluation) are taken into account, so only the remaining delta
+        is returned. The ``cogs_origin_line_id`` context key can be set to only generate the
+        vals for that specific invoice line instead of all of them.
+
+        TODO: master: this method only ever deals with a single invoice line at a time; move it
+        to ``account.move.line`` instead of looping over ``invoice_line_ids`` here.
         """
         self.ensure_one()
         price_unit_prec = self.env['decimal.precision'].precision_get('Product Price')
         sign = -1 if self.move_type == 'out_refund' else 1
 
+        invoice_line_ids = self.invoice_line_ids
+        if invoice_line_id := self.env.context.get('cogs_origin_line_id'):
+            invoice_line_ids = self.env['account.move.line'].browse(invoice_line_id)
+
+        invoice_lines_to_check = self.line_ids
+        if line_ids := self.env.context.get('cogs_invoice_line_ids'):
+            invoice_lines_to_check = self.env['account.move.line'].browse(line_ids)
+        cogs_by_origin = invoice_lines_to_check.filtered(lambda l: l.display_type == 'cogs').grouped('cogs_origin_id')
+
         lines_vals_list = []
-        for line in self.invoice_line_ids:
+        for line in invoice_line_ids:
             if not line._use_inventory_valuation():
                 continue
 
@@ -6049,19 +6246,24 @@ class AccountMove(models.Model):
             if self.company_currency_id.is_zero(balance) or float_is_zero(price_unit, precision_digits=price_unit_prec):
                 continue
 
+            cogs_lines = cogs_by_origin.get(line, self.env['account.move.line'])
+            existing_balance = sum(cogs_lines.filtered(lambda l: l.account_id == stock_account).mapped('balance'))
+
             common_vals = self._get_cogs_common_vals(line)
-            lines_vals_list.append({
-                **common_vals,
-                'price_unit': price_unit,
-                'balance': -balance,
-                'account_id': stock_account.id,
-            })
-            lines_vals_list.append({
-                **common_vals,
-                'price_unit': -price_unit,
-                'balance': balance,
-                'account_id': expense_account.id,
-            })
+            stock_balance = -balance - existing_balance
+            expense_balance = -stock_balance
+            if not self.company_currency_id.is_zero(stock_balance):
+                lines_vals_list += [{
+                    **common_vals,
+                    'price_unit': price_unit,
+                    'balance': stock_balance,
+                    'account_id': stock_account.id,
+                }, {
+                    **common_vals,
+                    'price_unit': -price_unit,
+                    'balance': expense_balance,
+                    'account_id': expense_account.id,
+                }]
         return lines_vals_list
 
     def _get_price_difference_lines_vals(self):
@@ -6169,7 +6371,7 @@ class AccountMove(models.Model):
                     raise RedirectWarning(
                         _(
                             "The company bank account (%(account_number)s) linked to this invoice is not trusted. "
-                            "Go to the Bank Settings, double-check that it is yours or correct the number, and click on Send Money to trust it.",
+                            "Go to the Bank Settings, double-check that it is yours or correct the number, and click on Trust Bank Account to trust it.",
                             account_number=invoice.partner_bank_id.display_name,
                         ),
                         invoice.partner_bank_id._get_records_action(),
@@ -6197,7 +6399,12 @@ class AccountMove(models.Model):
             # lines are recomputed accordingly (if the user didnt' change the rate manually)
             if not invoice.invoice_date:
                 if invoice.is_sale_document(include_receipts=True):
-                    is_manual_rate = invoice.invoice_currency_rate != invoice._get_expected_currency_rate_at(invoice.create_date.date())
+                    # Float compare is used to avoid rounding error forcing is_manual_rate.
+                    is_manual_rate = float_compare(
+                        invoice.invoice_currency_rate,
+                        invoice._get_expected_currency_rate_at(invoice._get_default_currency_rate_date()),
+                        precision_digits=9
+                    )
                     with self.env.protecting([self._fields['invoice_currency_rate']], invoice) if is_manual_rate else nullcontext():
                         invoice.invoice_date = fields.Date.context_today(self)
                 elif invoice.is_purchase_document(include_receipts=True):
@@ -6234,6 +6441,14 @@ class AccountMove(models.Model):
                     accounts_codes_names=format_list(self.env, mismatched_accounts.mapped('display_name'))
                 ))
 
+            move_taxes = move.line_ids.tax_ids | move.line_ids.tax_line_id
+            mismatched_taxes = move_taxes.filtered(lambda tax: tax.sudo().company_id not in move_company_and_parents)
+            if mismatched_taxes:
+                validation_msgs.add(self.env._(
+                    "The entry is using taxes (%(tax_names)s) from a different company.",
+                    tax_names=format_list(self.env, mismatched_taxes.mapped('display_name'))
+                ))
+
         if validation_msgs:
             msg = "\n".join([line for line in validation_msgs])
             raise UserError(msg)
@@ -6245,13 +6460,12 @@ class AccountMove(models.Model):
             ))
 
         if soft:
-            future_moves = self.filtered(lambda move: move.date > fields.Date.context_today(self))
+            future_moves, to_post = self.partitioned(lambda move: move.date > fields.Date.context_today(self))
             for move in future_moves:
                 if move.auto_post == 'no':
                     move.auto_post = 'at_date'
                 msg = _('This move will be posted at the accounting date: %(date)s', date=format_date(self.env, move.date))
                 move.message_post(body=msg)
-            to_post = self - future_moves
         else:
             to_post = self
 
@@ -6560,6 +6774,54 @@ class AccountMove(models.Model):
             'target': 'new',
         }
 
+    def _get_base_document_title(self):
+        """Return the base document title.
+
+        This method is the extension point for localizations to customize the
+        document title. Status prefixes are handled by '_get_document_title'.
+        """
+
+        self.ensure_one()
+
+        if self.is_debit_note() and self.move_type == 'out_invoice':
+            return self.env._("Debit Note")
+        if self.move_type == "out_invoice":
+            return self.env._("Invoice")
+        if self.move_type == "out_refund":
+            return self.env._("Credit Note")
+        if self.move_type == "in_invoice":
+            return (
+                self.env._("Self Billing")
+                if self.journal_id.is_self_billing
+                else self.env._("Vendor Bill")
+            )
+        if self.move_type == "in_refund":
+            return (
+                self.env._("Self Billing Credit Note")
+                if self.journal_id.is_self_billing
+                else self.env._("Vendor Credit Note")
+            )
+        return ""
+
+    def _get_document_title(self):
+        """Return the final document title for the PDF report.
+
+        The base document title is provided by '_get_base_document_title';
+        this method applies generic prefixes such as "Draft", and "Cancelled".
+        """
+
+        self.ensure_one()
+
+        doc_name = self._get_base_document_title()
+
+        if self.is_sale_document():
+            if self.state == 'draft':
+                doc_name = self.env._("Draft %(doc_name)s", doc_name=doc_name)
+            elif self.state == 'cancel':
+                doc_name = self.env._("Cancelled %(doc_name)s", doc_name=doc_name)
+
+        return doc_name
+
     # -------------------------------------------------------------------------
     # PUBLIC ACTIONS
     # -------------------------------------------------------------------------
@@ -6607,6 +6869,8 @@ class AccountMove(models.Model):
         for line in self.invoice_line_ids:
             if line.display_type in ('line_section', 'line_note'):
                 continue
+            if not line.product_id and line.account_id:
+                line.account_id = line.move_id.fiscal_position_id.map_account(line.account_id)
             if not line.price_unit:
                 lines_to_recompute |= line
                 continue
@@ -6904,9 +7168,16 @@ class AccountMove(models.Model):
         for move in self.filtered(lambda m: m.state == 'posted'):
             move.review_state = 'reviewed' if is_checked else 'todo'
 
+    def _is_draft_disabled(self):
+        self.ensure_one()
+        return self.need_cancel_request
+
     def button_draft(self):
         if any(move.state not in ('cancel', 'posted') for move in self):
             raise UserError(_("Only posted/cancelled journal entries can be reset to draft."))
+        if any(move._is_draft_disabled() for move in self):
+            raise UserError(_("You can't reset to draft those journal entries. You need to request a cancellation instead."))
+        self.invalidate_recordset()  # invalidate/recompute to avoid caching issues (e.g. test_credit_warning_excludes_reconciled_bank_statement_line)
 
         self._check_draftable()
         # We delete next auto_post move if draft
@@ -6993,6 +7264,14 @@ class AccountMove(models.Model):
                     user=self.env.user.name,
                     date=today,
                 )
+
+    def _detach_binary_fields(self, fnames):
+        """ Break the link between the attachments and the given binary fields: the
+        attachments remain linked to the records, but the fields become empty.
+        """
+        self.env['ir.attachment'].browse([
+            value.attachment_id for fname in fnames for value in self.mapped(fname) if value
+        ]).res_field = False
 
     def _unlink_next_draft_auto_post_moves(self):
         """
@@ -7279,6 +7558,10 @@ class AccountMove(models.Model):
     def is_receipt(self):
         return self.move_type in ['out_receipt', 'in_receipt']
 
+    def is_debit_note(self):
+        self.ensure_one()
+        return False
+
     @api.model
     def get_sale_types(self, include_receipts=False):
         return ['out_invoice', 'out_refund'] + (include_receipts and ['out_receipt'] or [])
@@ -7313,7 +7596,7 @@ class AccountMove(models.Model):
     def _get_action_with_base_document_layout_configurator(self, report_action):
         if (
             (
-                self.env.is_admin()
+                self.env.su or self.env.user._is_admin()
                 or self.env.user.has_group('account.group_account_basic')
             )
             and not self.env.company.external_report_layout_id
@@ -7337,21 +7620,7 @@ class AccountMove(models.Model):
         term_lines = self.line_ids.filtered(lambda line: line.display_type == 'payment_term')
         if not term_lines:
             return {}
-        unreconciled_paid_amount = sum(
-            payment.currency_id._convert(
-                payment.amount,
-                self.currency_id,
-                self.company_id,
-                payment.date
-            )
-            for payment in self.sudo().reconciled_payment_ids.filtered(
-                lambda p: (
-                    not p.is_reconciled
-                    and not p.is_matched
-                    and p.state == 'paid'
-                )
-            )
-        )
+
         installments = term_lines._get_installments_data()
         not_reconciled_installments = [x for x in installments if not x['reconciled']]
         overdue_installments = [x for x in not_reconciled_installments if x['type'] == 'overdue']
@@ -7403,8 +7672,8 @@ class AccountMove(models.Model):
             })
         else:
             installment_state = None
-            amount_due = self.amount_residual - unreconciled_paid_amount
-            next_amount_to_pay = self.amount_residual - unreconciled_paid_amount
+            amount_due = self.amount_residual_after_payments
+            next_amount_to_pay = self.amount_residual_after_payments
             next_payment_reference = self.name
             next_due_date = self.invoice_date_due
 
@@ -7428,7 +7697,7 @@ class AccountMove(models.Model):
             'due_date': self.invoice_date_due,
             'not_reconciled_installments': not_reconciled_installments,
             'is_last_installment': len(not_reconciled_installments) == 1,
-            'unreconciled_paid_amount': unreconciled_paid_amount,
+            'unreconciled_paid_amount': self.unreconciled_paid_amount,
             **additional_info,
         }
 
@@ -7488,24 +7757,6 @@ class AccountMove(models.Model):
         self.ensure_one()
         return self.company_id._get_violated_lock_dates(invoice_date, has_tax, self.journal_id)
 
-    def _get_lock_date_message(self, invoice_date, has_tax):
-        """Get a message describing the latest lock date affecting the specified date.
-        :param invoice_date: The date to be checked
-        :param has_tax: If any taxes are involved in the lines of the invoice
-        :return: a message describing the latest lock date affecting this move and the date it will be
-                 accounted on if posted, or False if no lock dates affect this move.
-        """
-        lock_dates = self._get_violated_lock_dates(invoice_date, has_tax)
-        if lock_dates:
-            invoice_date = self._get_accounting_date(invoice_date, has_tax, lock_dates=lock_dates)
-            tax_lock_date_message = _(
-                "The date is being set prior to: %(lock_date_info)s. "
-                "The Journal Entry will be accounted on %(invoice_date)s upon posting.",
-                lock_date_info=self.env['res.company']._format_lock_dates(lock_dates),
-                invoice_date=format_date(self.env, invoice_date))
-            return tax_lock_date_message
-        return False
-
     @api.model
     def _move_dict_to_preview_vals(self, move_vals, currency_id=None):
         preview_vals = {
@@ -7521,47 +7772,57 @@ class AccountMove(models.Model):
             line[2]['credit'] = currency_id and formatLang(self.env, line[2]['credit'], currency_obj=currency_id) or line[2]['credit']
         return preview_vals
 
+    def _get_qr_code_method(self):
+        """ Returns the QR-code generation method to use for the payment of this invoice:
+        the first eligible one given its current bank account, partner and currency,
+        or None if there is none.
+        """
+        self.ensure_one()
+        # Nothing left to pay: the invoice has no payment QR-code, don't check its data
+        if not self.display_qr_code or self.currency_id.is_zero(self.amount_residual):
+            return None
+        for candidate_method, _candidate_name in self.env['res.partner.bank'].get_available_qr_methods_in_sequence():
+            # An error here only means that the method doesn't apply to this invoice: try the next one
+            error_msg = self.partner_bank_id._get_error_messages_for_qr(candidate_method, self.partner_id, self.currency_id)
+            if not error_msg:
+                return candidate_method
+        return None
+
+    def _get_qr_code_errors(self):
+        """ Returns the error preventing the QR-code of this invoice to be generated, if any.
+        None is returned when the data is complete, or when no method is eligible at all
+        (not an error: the invoice simply has no QR-code).
+        """
+        self.ensure_one()
+        qr_code_method = self._get_qr_code_method()
+        if not qr_code_method:
+            return None
+        return self.partner_bank_id._check_for_qr_code_errors(
+            qr_method=qr_code_method,
+            amount=self.amount_residual,
+            currency=self.currency_id,
+            debtor_partner=self.partner_id,
+            free_communication=self.payment_reference or self.name,
+            structured_communication=self.payment_reference,
+        )
+
     def _generate_qr_code(self, silent_errors=False):
         """ Generates and returns a QR-code generation URL for this invoice,
         raising an error message if something is misconfigured.
 
-        The chosen QR generation method is the one set in qr_method field if there is one,
-        or the first eligible one found. If this search had to be performed and
-        and eligible method was found, qr_method field is set to this method before
-        returning the URL. If no eligible QR method could be found, we return None.
+        The QR generation method is chosen each time from the current data of the
+        invoice, see _get_qr_code_method(). If no eligible QR method could be found,
+        we return None.
         """
         self.ensure_one()
 
-        if not self.display_qr_code:
-            return None
-
-        qr_code_method = self.qr_code_method
-        if qr_code_method:
-            # If the user set a qr code generator manually, we check that we can use it
-            error_msg = self.partner_bank_id._get_error_messages_for_qr(self.qr_code_method, self.partner_id, self.currency_id)
-            if error_msg:
-                raise UserError(error_msg)
-        else:
-            # Else we find one that's eligible and assign it to the invoice
-            for candidate_method, _candidate_name in self.env['res.partner.bank'].get_available_qr_methods_in_sequence():
-                error_msg = self.partner_bank_id._get_error_messages_for_qr(candidate_method, self.partner_id, self.currency_id)
-                if not error_msg:
-                    qr_code_method = candidate_method
-                    break
-
+        qr_code_method = self._get_qr_code_method()
         if not qr_code_method:
             # No eligible method could be found; we can't generate the QR-code
             return None
 
         unstruct_ref = self.payment_reference or self.name
-        rslt = self.partner_bank_id.build_qr_code_base64(self.amount_residual, unstruct_ref, self.payment_reference, self.currency_id, self.partner_id, qr_code_method, silent_errors=silent_errors)
-
-        # We only set qr_code_method after generating the url; otherwise, it
-        # could be set even in case of a failure in the QR code generation
-        # (which would change the field, but not refresh UI, making the displayed data inconsistent with db)
-        self.qr_code_method = qr_code_method
-
-        return rslt
+        return self.partner_bank_id.build_qr_code_base64(self.amount_residual, unstruct_ref, self.payment_reference, self.currency_id, self.partner_id, qr_code_method, silent_errors=silent_errors)
 
     def _generate_portal_payment_qr(self):
         # This method is designed to prevent traceback.
@@ -7618,6 +7879,20 @@ class AccountMove(models.Model):
             'content': content_by_id[self.id],
         }
 
+    def _get_invoice_files(self):
+        """ Return the files generated for this invoice, along with what they are used for:
+
+        * file:     BinaryValue: The file, stored in an attachment, which must not be empty.
+        * send:     bool: Whether the file is sent along with the invoice.
+        * chatter:  bool: Whether the file is displayed in the chatter.
+
+        :returns: A list of dictionaries.
+        """
+        self.ensure_one()
+        if invoice_pdf := self.invoice_pdf_report_file:
+            return [{'file': invoice_pdf, 'send': True, 'chatter': True}]
+        return []
+
     def _get_invoice_legal_documents(self, filetype, allow_fallback=False):
         """ Retrieve the invoice legal document of type filetype.
         :param filetype: the type of legal document to retrieve. Example: 'pdf'.
@@ -7628,11 +7903,11 @@ class AccountMove(models.Model):
         """
         self.ensure_one()
         if filetype == 'pdf':
-            if invoice_pdf := self.invoice_pdf_report_id:
+            if invoice_pdf := self.invoice_pdf_report_file:
                 return [{
-                    'filename': invoice_pdf.name,
+                    'filename': invoice_pdf.filename,
                     'filetype': invoice_pdf.mimetype,
-                    'content': invoice_pdf.raw,
+                    'content': invoice_pdf,
                 }]
             elif allow_fallback:
                 return [self._get_invoice_pdf_proforma()]
@@ -7646,7 +7921,7 @@ class AccountMove(models.Model):
         [{'filename': 'INV_2024_0001.pdf', 'filetype': 'pdf', 'content': ...}, ...]
         """
         self.ensure_one()
-        if self.invoice_pdf_report_id:
+        if self.invoice_pdf_report_file:
             attachments = self.env['account.move.send']._get_invoice_extra_attachments(self)
             return [
                 {
@@ -7721,11 +7996,15 @@ class AccountMove(models.Model):
         return res
 
     def _get_discount_allocation_account(self):
+        account = None
         if self.is_sale_document(include_receipts=True) and self.company_id.account_discount_expense_allocation_id:
-            return self.company_id.account_discount_expense_allocation_id
+            account = self.company_id.account_discount_expense_allocation_id
         if self.is_purchase_document(include_receipts=True) and self.company_id.account_discount_income_allocation_id:
-            return self.company_id.account_discount_income_allocation_id
-        return None
+            account = self.company_id.account_discount_income_allocation_id
+
+        if account and self.fiscal_position_id:
+            account = self.fiscal_position_id.map_account(account)
+        return account
 
     def _get_available_invoice_template_pdf_report_ids(self):
         """
@@ -7751,6 +8030,7 @@ class AccountMove(models.Model):
             and not self.highlight_send_button
             and self.env.user.has_group('account.group_account_basic')
             and self.amount_residual > 0
+            and self.invoice_date_due
             and self.invoice_date_due < fields.Date.context_today(self)
         )
 
@@ -7941,7 +8221,7 @@ class AccountMove(models.Model):
             )
 
         def filter_found(partner):
-            return not company or partner.company_id.id in [False, company.id] or partner.partner_share
+            return not company or partner.company_id.id in [False, company.id] or partner.user_ids
 
         # Search for partner that sent the mail.
         from_mail_addresses = email_split(msg_dict.get('from', ''))
@@ -8006,8 +8286,9 @@ class AccountMove(models.Model):
         # Dispatch the attachments into groups, and create a new invoice for each group beyond the first.
         valid_files_data = []
         extra_files_data = []
+        is_email = new_message.message_type == 'email'
         for file_data in files_data:
-            if self._should_attach_to_record(file_data['attachment']) or file_data['xml_tree'] is not None:
+            if self.with_context(from_email=is_email)._should_attach_to_record(file_data['attachment']) or file_data['xml_tree'] is not None:
                 valid_files_data.append(file_data)
             else:
                 extra_files_data.append(file_data)
@@ -8110,7 +8391,9 @@ class AccountMove(models.Model):
     def _get_mail_thread_data_attachments(self):
         res = super()._get_mail_thread_data_attachments()
         # else, attachments with 'res_field' get excluded
-        return res | self.env['account.move.send']._get_invoice_extra_attachments(self)
+        return res | self.env['ir.attachment'].browse([
+            invoice_file['file'].attachment_id for invoice_file in self._get_invoice_files() if invoice_file['chatter']
+        ])
 
     def _get_lang(self):
         self.ensure_one()

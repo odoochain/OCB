@@ -28,7 +28,7 @@ patch(Message.prototype, {
         return {
             ...super.attClass,
             "o-needaction-message o-rounded-bubble bg-view shadow-sm border pb-1 pt-sm-2":
-                this.message.needaction && this.env.inChatter,
+                this.message.needaction && this.ancestors.inChatter,
         };
     },
     get authorAvatarAttClass() {
@@ -110,8 +110,6 @@ patch(Message.prototype, {
     /** @returns {TranslatedString} */
     formatTrackingOrNone(trackingFieldInfo, trackingValue) {
         const formattedValue = this.formatTracking(trackingFieldInfo, trackingValue);
-        return formattedValue
-            ? this.props.messageSearch?.highlight(formattedValue) ?? formattedValue
-            : _t("None");
+        return formattedValue ? this.maybeHighlight(formattedValue) : _t("None");
     },
 });

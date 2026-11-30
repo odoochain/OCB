@@ -1,15 +1,17 @@
 import { registerThreadAction } from "@mail/core/common/thread_actions";
 
 import { _t } from "@web/core/l10n/translation";
+import { user } from "@web/core/user";
 
 export const expandDiscussSequenceGroup = 5;
 export const expandDiscussSequenceQuick = 0;
 
 registerThreadAction("expand-discuss", {
-    condition: ({ channel, owner, store }) =>
+    condition: ({ ancestors, channel, owner, store }) =>
+        user.isRegularUser &&
         channel &&
-        owner.props.chatWindow?.isOpen &&
-        !store.env.services.ui.isSmall &&
+        ancestors.inChatWindow &&
+        !store.ui.isSmall() &&
         !owner.isDiscussSidebarChannelActions,
     icon: "expand_content",
     name: _t("Open in Discuss"),
@@ -31,7 +33,8 @@ registerThreadAction("expand-discuss", {
 });
 registerThreadAction("advanced-settings", {
     condition: ({ channel, owner }) =>
-        ["owner", "admin"].includes(channel?.self_member_id?.channel_role) &&
+        ["channel", "group"].includes(channel?.channel_type) &&
+        ["owner", "admin"].includes(channel.self_member_id?.channel_role) &&
         !owner.isDiscussContent,
     onSelected: ({ channel, store }) => {
         store.env.services.action.doAction({
@@ -51,11 +54,9 @@ registerThreadAction("advanced-settings", {
 registerThreadAction("view-recordings", {
     condition: ({ channel, owner }) => channel && !owner.isDiscussContent,
     async onSelected({ channel, store }) {
-        const action = await store.env.services.orm.call(
-            "discuss.channel",
-            "action_view_recordings",
-            [[channel.id]]
-        );
+        const action = await store.orm.call("discuss.channel", "action_view_recordings", [
+            [channel.id],
+        ]);
         if (action) {
             await store.env.services.action.doAction(action);
         }

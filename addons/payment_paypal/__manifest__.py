@@ -12,7 +12,6 @@
         "views/payment_form_templates.xml",
         "views/payment_paypal_templates.xml",
         "views/payment_provider_views.xml",
-        "views/payment_transaction_views.xml",
         "data/payment_method_data.xml",
         "data/payment_provider_data.xml",
     ],
@@ -21,7 +20,7 @@
     "assets": {
         "web.assets_frontend": [
             "payment_paypal/static/src/interactions/**/*",
-            "payment_paypal/static/src/scss/payment_paypal.scss",
+            "payment_paypal/static/src/scss/payment_paypal.css",
         ],
         "web.assets_backend": ["payment_paypal/static/src/onboarding/**/*"],
     },

@@ -1,4 +1,4 @@
-import { describe, test, expect } from "@odoo/hoot";
+import { test, expect } from "@odoo/hoot";
 import { getFilledOrder, setupPosEnv } from "../utils";
 import { definePosModels } from "../data/generate_model_definitions";
 
@@ -265,7 +265,7 @@ test("preventRoundingErrorsCombo", async () => {
     store.models["product.product"].get(8).taxes_id = [1];
     store.models["product.product"].get(9).taxes_id = [1];
     store.models["pos.preset"].get(1).pricelist_id = false;
-    store.models["product.combo"].get(1).qty_free = 3;
+    store.models["product.combo"].get(1).included_qty = 3;
     store.models["product.combo"].get(1).base_price = 10;
     const comboProduct1 = store.models["product.combo.item"].get(1);
     const comboProduct2 = store.models["product.combo.item"].get(2);
@@ -429,16 +429,6 @@ test("isCustomerRequired", async () => {
         expect(order.isCustomerRequired).toBe(true);
         order.to_invoice = false;
     }
-    {
-        // split payment (customer account)
-        const customerAccountMethod = posStore.models["pos.payment.method"].get(3);
-        order.addPaymentline(customerAccountMethod);
-        expect(order.isCustomerRequired).toBe(true);
-        order.partner_id = existingPartner;
-        expect(order.isCustomerRequired).toBe(false);
-        order.partner_id = false;
-        order.removePaymentline(order.payment_ids[0]);
-    }
     expect(order.isCustomerRequired).toBe(false);
 });
 
@@ -515,7 +505,7 @@ test("priceDoesntChangeWhenChangingPreset", async () => {
     const store = await setupPosEnv();
     store.models["pos.preset"].get(1).pricelist_id = false;
     const otherPreset = store.models["pos.preset"].get(2);
-    store.models["product.combo"].get(1).qty_free = 2;
+    store.models["product.combo"].get(1).included_qty = 2;
     const comboProduct1 = store.models["product.combo.item"].get(1);
     const comboProductExtra = store.models["product.combo.item"].get(2);
     const comboProduct2 = store.models["product.combo.item"].get(3);
@@ -612,56 +602,61 @@ test("finalized", async () => {
     expect(order.finalized).toBe(true);
 });
 
-describe("print history", () => {
-    test("lastPrints", async () => {
-        const store = await setupPosEnv();
+test("comboLineSplitFollowsChoicesSequence", async () => {
+    const store = await setupPosEnv();
+    store.models["pos.preset"].get(1).pricelist_id = false;
+    store.models["product.product"].get(7).lst_price = 100;
+    const chairsCombo = store.models["product.combo"].get(1);
+    const desksCombo = store.models["product.combo"].get(2);
+    chairsCombo.included_qty = 2;
+    chairsCombo.qty_max = 2;
+    const template = store.models["product.template"].get(7);
+    // The chairs choice is displayed last but comes first in the configurator payload (by id)
+    template.combo_ids = [desksCombo.id, chairsCombo.id];
+    const chair = store.models["product.combo.item"].get(1);
+    const desk = store.models["product.combo.item"].get(3);
+
+    const checkComboLines = async (basePrice, expectedLines) => {
+        chairsCombo.base_price = basePrice;
+        desksCombo.base_price = basePrice;
         const order = store.addNewOrder();
-
-        order.print_history = false;
-        expect(order.lastPrints).toEqual([]);
-
-        order.print_history = [
+        await store.addLineToOrder(
             {
-                addedQuantity: [{ product_id: 1, quantity: 2 }],
-                noteChange: [{ product_id: 1, note: "New note" }],
-                noteUpdate: [{ product_id: 1, note: "Updated note" }],
-                removedQuantity: [{ product_id: 1, quantity: -1 }],
+                product_tmpl_id: template,
+                payload: [
+                    [
+                        { combo_item_id: chair, qty: 2 },
+                        { combo_item_id: desk, qty: 1 },
+                    ],
+                ],
+                qty: 1,
             },
-        ];
-        expect(order.lastPrints).toEqual([
-            {
-                addedQuantity: [{ product_id: 1, quantity: 2 }],
-                noteChange: [{ product_id: 1, note: "New note" }],
-                noteUpdate: [{ product_id: 1, note: "Updated note" }],
-                removedQuantity: [{ product_id: 1, quantity: -1 }],
-            },
-        ]);
-    });
+            order
+        );
+        const getComboLines = () =>
+            order.lines[0].combo_line_ids.map((line) => [
+                line.combo_item_id.id,
+                line.qty,
+                Math.round(line.price_unit * 100) / 100,
+            ]);
+        expect(getComboLines()).toEqual(expectedLines);
+        // The prices are recomputed when the pricelist is set
+        order.setPricelist(order.pricelist_id);
+        expect(getComboLines()).toEqual(expectedLines);
+    };
 
-    test("pushLastPrints", async () => {
-        const store = await setupPosEnv();
-        const order = store.addNewOrder();
-        const printData = {
-            addedQuantity: [{ product_id: 1, quantity: 2 }],
-            noteChange: [{ product_id: 1, note: "New note" }],
-            noteUpdate: [{ product_id: 1, note: "Updated note" }],
-            removedQuantity: [{ product_id: 1, quantity: -1 }],
-            quanity: 5,
-            categoryCount: 3,
-        };
-
-        order.pushLastPrints(printData);
-        expect(order.lastPrints).toEqual([
-            {
-                addedQuantity: [{ product_id: 1, quantity: 2 }],
-                noteChange: [{ product_id: 1, note: "New note" }],
-                noteUpdate: [{ product_id: 1, note: "Updated note" }],
-                removedQuantity: [{ product_id: 1, quantity: -1 }],
-                internal_note: undefined,
-                general_customer_note: undefined,
-            },
-        ]);
-    });
+    // The last chair absorbs the rounding difference
+    await checkComboLines(10, [
+        [desk.id, 1, 33.33],
+        [chair.id, 1, 33.33],
+        [chair.id, 1, 33.34],
+    ]);
+    // Choices with a free product have a 0 base price: the last chair gets the combo price
+    await checkComboLines(0, [
+        [desk.id, 1, 0],
+        [chair.id, 1, 0],
+        [chair.id, 1, 100],
+    ]);
 });
 
 test("Ignore attribute always extra price with combo", async () => {

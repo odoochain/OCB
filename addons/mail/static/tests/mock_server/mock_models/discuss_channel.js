@@ -12,6 +12,7 @@ import {
     serverState,
 } from "@web/../tests/web_test_helpers";
 import { deserializeDateTime, serializeDateTime, today } from "@web/core/l10n/dates";
+import { formatList } from "@web/core/l10n/utils";
 import { ensureArray } from "@web/core/utils/arrays";
 import { uniqueId } from "@web/core/utils/functions";
 
@@ -96,6 +97,32 @@ export class DiscussChannel extends models.ServerModel {
             const members = channel.channel_member_ids ?? [];
             members.sort();
             channel.channel_name_member_ids = members.slice(0, 3);
+        }
+    }
+
+    _compute_display_name() {
+        /** @type {import("mock_models").DiscussChannelMember} */
+        const DiscussChannelMember = this.env["discuss.channel.member"];
+        /** @type {import("mock_models").ResPartner} */
+        const ResPartner = this.env["res.partner"];
+        /** @type {import("mock_models").MailGuest} */
+        const MailGuest = this.env["mail.guest"];
+        for (const channel of this) {
+            if (channel.name) {
+                channel.display_name = channel.name;
+                continue;
+            }
+            const parts = (channel.channel_name_member_ids ?? []).map((id) => {
+                const [member] = DiscussChannelMember.browse(id);
+                const [partner] = ResPartner.browse(member?.partner_id);
+                const [guest] = MailGuest.browse(member?.guest_id);
+                return partner?.name || guest?.name;
+            });
+            if (channel.channel_member_ids.length > 3) {
+                const remaining = channel.channel_member_ids.length - 3;
+                parts.push(remaining === 1 ? "1 other" : `${remaining} others`);
+            }
+            channel.display_name = formatList(parts);
         }
     }
 
@@ -280,6 +307,37 @@ export class DiscussChannel extends models.ServerModel {
             );
         }
         return DiscussChannelMember.browse(insertedChannelMembers);
+    }
+
+    /**
+     * @param {number[]} ids
+     * @param {string[]} emails
+     */
+    invite_by_email(ids, emails) {
+        const kwargs = getKwArgs(arguments, "ids", "emails");
+        ids = kwargs.ids;
+        emails = kwargs.emails;
+        /** @type {import("mock_models").BusBus} */
+        const BusBus = this.env["bus.bus"];
+        /** @type {import("mock_models").DiscussChannelMember} */
+        const DiscussChannelMember = this.env["discuss.channel.member"];
+        /** @type {import("mock_models").MailGuest} */
+        const MailGuest = this.env["mail.guest"];
+        const [channel] = this.browse(ids);
+        const memberIds = emails.map((email) =>
+            DiscussChannelMember.create({
+                channel_id: channel.id,
+                guest_id: MailGuest.create({ email, name: email }),
+                invitation_sent_dt: serializeDateTime(DateTime.now()),
+            })
+        );
+        BusBus._sendone(
+            channel,
+            "mail.record/insert",
+            new Store()
+                .add(DiscussChannelMember.browse(memberIds), "_store_member_fields")
+                .as_dict()
+        );
     }
 
     /**
@@ -540,7 +598,7 @@ export class DiscussChannel extends models.ServerModel {
                 ]);
                 return MailNotification._filter([
                     ["res_partner_id", "=", this.env.user.partner_id],
-                    ["is_read", "=", false],
+                    ["read_date", "=", false],
                     ["mail_message_id", "in", messages.map((message) => message.id)],
                 ]).length;
             });
@@ -621,6 +679,10 @@ export class DiscussChannel extends models.ServerModel {
         return ["channel", "group"];
     }
 
+    _types_notified_on_rename() {
+        return ["channel", "group"];
+    }
+
     /**
      * @param {number[]} ids
      * @param {string} name
@@ -633,14 +695,6 @@ export class DiscussChannel extends models.ServerModel {
 
         const [channel] = this.browse(ids);
         this.write([channel.id], { name });
-        this.message_post(
-            channel.id,
-            makeKwArgs({
-                body: `<div data-oe-type="channel_rename" class="o_mail_notification">${name}</div>`,
-                message_type: "notification",
-                subtype_xmlid: "mail.mt_comment",
-            })
-        );
     }
 
     /**
@@ -702,6 +756,7 @@ export class DiscussChannel extends models.ServerModel {
                 channel_type: "channel",
                 group_public_id: self.group_public_id,
                 from_message_id: message?.id,
+                last_interest_dt: serializeDateTime(DateTime.now().minus({ seconds: 1 })),
                 name: message
                     ? convertBrToLineBreak(markup(message.body)).substring(0, 30)
                     : name || "New Thread",
@@ -710,6 +765,24 @@ export class DiscussChannel extends models.ServerModel {
         );
         const store = new Store().add(subChannels, "_store_channel_fields");
         BusBus._sendone(partner, "mail.record/insert", store.as_dict());
+        if (message) {
+            BusBus._sendone(
+                self,
+                "mail.record/insert",
+                new Store()
+                    .add(MailMessage.browse(message.id), (res) =>
+                        res.one(
+                            "linkedSubChannel",
+                            (r) => {
+                                r.extend(["last_interest_dt", "name"]);
+                                r.one("parent_channel_id", []);
+                            },
+                            { value: subChannels }
+                        )
+                    )
+                    .as_dict()
+            );
+        }
         this.message_post(
             self.id,
             makeKwArgs({
@@ -932,6 +1005,21 @@ export class DiscussChannel extends models.ServerModel {
                     "mail.record/insert",
                     new Store().add(this.browse(channel.id), Object.fromEntries(changes)).as_dict(),
                 ]);
+            }
+            if (
+                "name" in values &&
+                channel.name !== previousBasicInfo.name &&
+                this._types_notified_on_rename().includes(channel.channel_type)
+            ) {
+                this.message_post(
+                    channel.id,
+                    makeKwArgs({
+                        body: `<div data-oe-type="channel_rename" class="o_mail_notification">${
+                            channel.name || channel.display_name
+                        }</div>`,
+                        subtype_xmlid: "mail.mt_comment",
+                    })
+                );
             }
         }
         if (notifications.length) {

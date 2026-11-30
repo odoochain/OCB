@@ -1,8 +1,8 @@
-import { registry } from "@web/core/registry";
 import { services } from "@web/core/services";
 import { Tooltip } from "./tooltip";
 import { hasTouch } from "@web/core/browser/feature_detection";
 import { PopoverPlugin } from "@web/core/popover/popover_plugin";
+import { generateHTMLId } from "@web/core/utils/strings";
 
 import { onWillDestroy, Plugin, useListener, usePlugin } from "@odoo/owl";
 
@@ -14,6 +14,10 @@ import { onWillDestroy, Plugin, useListener, usePlugin } from "@odoo/owl";
  *
  * Usage:
  *   <button data-tooltip="This is a tooltip">Do something</button>
+ *
+ * The tooltip isn't displayed if it would only repeat what the user can already
+ * read, i.e. if its content is exactly the text content of the element, and if
+ * that text is entirely displayed (not truncated by an overflow).
  *
  * The ideal position of the tooltip can be specified thanks to the attribute
  * "data-tooltip-position":
@@ -43,49 +47,52 @@ import { onWillDestroy, Plugin, useListener, usePlugin } from "@odoo/owl";
 export const OPEN_DELAY = 400;
 export const CLOSE_DELAY = 200;
 export const SHOW_AFTER_DELAY = 250;
+export const TOUCH_MOVE_THRESHOLD = 5;
 const TOOLTIP_SELECTOR = "[data-tooltip], [data-tooltip-template]";
 const TOOLTIP_SELECTOR_WITH_TITLE = TOOLTIP_SELECTOR + ", [title]";
 
-export class TooltipPlugin extends Plugin {
-    /** @private */
-    popover = usePlugin(PopoverPlugin);
-    /** @private */
-    openTooltipTimeout = null;
-    /** @private */
-    closeTooltip = null;
-    /** @private */
-    showTimer = null;
-    /** @private */
-    target = null;
-    /** @private */
-    interval = null;
+class TooltipPlugin extends Plugin {
+    #popover = usePlugin(PopoverPlugin);
+    #openTooltipTimeout = null;
+    #closeTooltip = null;
+    #showTimer = null;
+    #touchStartPosition = null;
+    #target = null;
+    #interval = null;
 
     setup() {
-        this.interval = window.setInterval(() => {
-            if (this.shouldCleanup()) {
-                this.cleanup();
+        this.#interval = window.setInterval(() => {
+            if (this.#shouldCleanup()) {
+                this.#cleanup();
             }
         }, CLOSE_DELAY);
 
         if (hasTouch()) {
-            const onTouchCancelEnd = this.onTouchCancelEnd.bind(this);
-            useListener(document.body, "touchstart", this.onTouchStart.bind(this));
+            const onTouchCancelEnd = this.#onTouchCancelEnd.bind(this);
+            useListener(document.body, "touchstart", this.#onTouchStart.bind(this));
+            useListener(document.body, "touchmove", this.#onTouchMove.bind(this));
             useListener(document.body, "touchend", onTouchCancelEnd);
             useListener(document.body, "touchcancel", onTouchCancelEnd);
         }
 
         // Listen (using event delegation) to "mouseenter" events to open the tooltip if any
-        useListener(document.body, "mouseenter", this.onMouseenter.bind(this), {
+        useListener(document.body, "mouseenter", this.#onMouseenterOrFocusin.bind(this), {
+            capture: true,
+        });
+        // Listen (using event delegation) to "focusin" events to open the tooltip if any
+        useListener(document.body, "focusin", this.#onMouseenterOrFocusin.bind(this), {
             capture: true,
         });
         // Listen (using event delegation) to "mouseleave" events to close the tooltip if any
-        useListener(document.body, "mouseleave", this.cleanupTooltip.bind(this), {
+        useListener(document.body, "mouseleave", this.#cleanupTooltip.bind(this), {
             capture: true,
         });
-        useListener(document.body, "click", this.onClick.bind(this), { capture: true });
+        // Listen (using event delegation) to "focusout" events to close the tooltip if any
+        useListener(document.body, "focusout", this.#onFocusout.bind(this), { capture: true });
+        useListener(document.body, "click", this.#onClick.bind(this), { capture: true });
 
         onWillDestroy(() => {
-            window.clearInterval(this.interval);
+            window.clearInterval(this.#interval);
         });
     }
 
@@ -93,9 +100,8 @@ export class TooltipPlugin extends Plugin {
      * Detect if the current node is the `sup` tooltip node
      * @param {HTMLElement} el
      * @return {boolean}
-     * @private
      */
-    isHelpNode(el) {
+    #isHelpNode(el) {
         return (
             el.textContent === "?" &&
             (el.hasAttribute("data-tooltip") || el.hasAttribute("data-tooltip-template"))
@@ -103,26 +109,129 @@ export class TooltipPlugin extends Plugin {
     }
 
     /**
-     * Closes the currently opened tooltip if any, or prevent it from opening.
-     * @private
+     * Detect if the content of the element is truncated by an overflow.
+     * Note that elements that can't be measured (e.g. non blockified inline
+     * elements, whose clientWidth is 0) can't truncate their own content.
+     *
+     * @param {HTMLElement} el
+     * @return {boolean}
      */
-    cleanup() {
-        this.target = null;
-        window.clearTimeout(this.openTooltipTimeout);
-        this.openTooltipTimeout = null;
-        if (this.closeTooltip) {
-            this.closeTooltip();
-            this.closeTooltip = null;
+    #isOverflowing(el) {
+        return (
+            el.clientWidth > 0 &&
+            (el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight)
+        );
+    }
+
+    /**
+     * Detect if the element is (partially) clipped by one of its ancestors.
+     * Such an element doesn't overflow itself, but is visually cut anyway
+     * (e.g. an inline element inside a ".text-truncate" container, or a
+     * "flex-shrink-0" element inside a narrower one).
+     *
+     * @param {HTMLElement} el
+     * @return {boolean}
+     */
+    #isClippedByAncestor(el) {
+        const { top, right, bottom, left } = el.getBoundingClientRect();
+        for (
+            let parent = el.parentElement;
+            parent && parent !== document.documentElement;
+            parent = parent.parentElement
+        ) {
+            if (!this.#isOverflowing(parent)) {
+                continue; // nothing sticks out of that ancestor, nor does el
+            }
+            // that check is only done on the few ancestors having an
+            // overflowing content, as "getComputedStyle" isn't free
+            const { overflowX, overflowY } = getComputedStyle(parent);
+            if (overflowX === "visible" && overflowY === "visible") {
+                continue; // that ancestor doesn't clip its content
+            }
+            const rect = parent.getBoundingClientRect();
+            if (
+                left < rect.left - 1 ||
+                right > rect.right + 1 ||
+                top < rect.top - 1 ||
+                bottom > rect.bottom + 1
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Detect if the text displayed by the element is entirely visible, i.e.
+     * if it is neither truncated by an overflow (on the element itself or
+     * on one of its descendants, e.g. an inner ".text-truncate"), nor
+     * clipped by one of its ancestors.
+     *
+     * @param {HTMLElement} el
+     * @return {boolean}
+     */
+    #isTextEntirelyVisible(el) {
+        if (this.#isOverflowing(el)) {
+            return false; // most common case: the element itself is truncated
+        }
+        for (const descendant of el.querySelectorAll("*")) {
+            // "isOverflowing" is a couple of integer reads, while
+            // "textContent" walks the subtree of the element, so we only
+            // look at the text of the few descendants that overflow: those
+            // displaying no text can't hide any part of it anyway (e.g. a
+            // button displaying only an icon).
+            if (this.#isOverflowing(descendant) && descendant.textContent.trim()) {
+                return false;
+            }
+        }
+        return !this.#isClippedByAncestor(el);
+    }
+
+    /**
+     * Detect if the tooltip would only repeat what the user can already
+     * read, i.e. if it is a plain text tooltip (no template) whose content
+     * is the text displayed by the element, that text being entirely
+     * visible (i.e. neither truncated by an overflow nor clipped).
+     *
+     * @param {HTMLElement} el
+     * @param {string} tooltip
+     * @param {string} [template]
+     * @return {boolean}
+     */
+    #isTooltipRedundant(el, tooltip, template) {
+        if (template) {
+            return false; // dynamic content, nothing to compare
+        }
+        const normalize = (str) => str.replace(/\s+/g, " ").trim();
+        // "innerText" is used instead of "textContent" as it only contains
+        // the text that is actually rendered, ignoring e.g. a label hidden
+        // by a "d-none" on small screens, which the tooltip must display.
+        if (normalize(el.innerText) !== normalize(tooltip)) {
+            return false;
+        }
+        return this.#isTextEntirelyVisible(el);
+    }
+
+    /**
+     * Closes the currently opened tooltip if any, or prevent it from opening.
+     */
+    #cleanup() {
+        this.#target?.removeAttribute("aria-describedby");
+        this.#target = null;
+        window.clearTimeout(this.#openTooltipTimeout);
+        this.#openTooltipTimeout = null;
+        if (this.#closeTooltip) {
+            this.#closeTooltip();
+            this.#closeTooltip = null;
         }
     }
 
     /**
      * Checks whether the target of the current tooltip has been removed from the DOM.
      * @returns {boolean}
-     * @private
      */
-    shouldCleanup() {
-        return this.target?.isConnected === false;
+    #shouldCleanup() {
+        return this.#target?.isConnected === false;
     }
 
     /**
@@ -140,28 +249,44 @@ export class TooltipPlugin extends Plugin {
      * @param {'top'|'bottom'|'left'|'right'} param1.position
      * @param {number} [param1.delay] delay after which the popover should
      *  open
-     * @private
      */
-    openTooltip(el, { tooltip = "", template, info, position, delay = OPEN_DELAY }) {
-        this.cleanup();
+    #openTooltip(el, { tooltip = "", template, info, position, delay = OPEN_DELAY }) {
+        this.#cleanup();
         if (!tooltip && !template) {
             return;
         }
 
-        this.target = el;
+        this.#target = el;
         // Prevent title from showing on a parent at the same time (break the title scope heritage)
-        if (!this.target.title) {
-            this.target.title = "";
+        if (!this.#target.title) {
+            this.#target.title = "";
         }
-        const timeoutDelay = this.isHelpNode(el) ? 0 : delay;
-        this.openTooltipTimeout = window.setTimeout(() => {
-            // verify that the element is still in the DOM
-            if (this.target.isConnected) {
-                this.closeTooltip = this.popover.add(
-                    this.target,
+        // Minimal effort to ensure the tooltip doesn't repeat the aria-label.
+        // This doesn't take into account other accessible names (alt, label...)
+        const isMeaningfulTooltip =
+            tooltip &&
+            !this.#target.ariaLabel?.toLowerCase().includes(tooltip.trim().toLowerCase());
+        if (isMeaningfulTooltip) {
+            this.#target.setAttribute("aria-description", tooltip);
+        }
+
+        const timeoutDelay = this.#isHelpNode(el) ? 0 : delay;
+        this.#openTooltipTimeout = window.setTimeout(() => {
+            // verify that the element is still in the DOM, and that the
+            // tooltip is actually useful
+            if (
+                this.#target.isConnected &&
+                !this.#isTooltipRedundant(this.#target, tooltip, template)
+            ) {
+                const tooltipId = generateHTMLId("tooltip_");
+                if (isMeaningfulTooltip) {
+                    this.#target.setAttribute("aria-describedby", tooltipId);
+                }
+                this.#closeTooltip = this.#popover.add(
+                    this.#target,
                     Tooltip,
                     { tooltip, template, info },
-                    { position }
+                    { position, role: "tooltip", id: tooltipId }
                 );
             }
         }, timeoutDelay);
@@ -174,9 +299,8 @@ export class TooltipPlugin extends Plugin {
      *
      * @param {HTMLElement} el
      * @param { boolean | undefined } titleTooltip
-     * @private
      */
-    openElementsTooltip(el, titleTooltip) {
+    #openElementsTooltip(el, titleTooltip) {
         // Fix weird behavior in Firefox where MouseEvent can be dispatched
         // from TEXT_NODE, even if they shouldn't...
         if (el.nodeType === Node.TEXT_NODE) {
@@ -184,7 +308,7 @@ export class TooltipPlugin extends Plugin {
         }
         const selector = titleTooltip ? TOOLTIP_SELECTOR_WITH_TITLE : TOOLTIP_SELECTOR;
         const element = el.closest(selector);
-        if (element && element === this.target) {
+        if (element && element === this.#target) {
             return;
         }
         if (element) {
@@ -202,7 +326,7 @@ export class TooltipPlugin extends Plugin {
             if (dataset.tooltipDelay) {
                 params.delay = parseInt(dataset.tooltipDelay, 10);
             }
-            this.openTooltip(element, params);
+            this.#openTooltip(element, params);
         }
     }
 
@@ -211,10 +335,9 @@ export class TooltipPlugin extends Plugin {
      * if there is, creates a timeout to open the corresponding tooltip
      * after a delay.
      *
-     * @param {MouseEvent} ev a "mouseenter" event
-     * @private
+     * @param {MouseEvent|FocusEvent} ev a "mouseenter" or "focusin" event
      */
-    onMouseenter(ev) {
+    #onMouseenterOrFocusin(ev) {
         const target = ev.target?.closest(TOOLTIP_SELECTOR_WITH_TITLE);
         if (!target) {
             return;
@@ -222,16 +345,16 @@ export class TooltipPlugin extends Plugin {
         if (target.title?.length) {
             // If we have a title attribute on a node, we should close the currently displayed tooltip
             // to avoid showing the tooltip and the title at the same time.
-            if (this.openTooltipTimeout) {
-                this.cleanup();
+            if (this.#openTooltipTimeout) {
+                this.#cleanup();
             }
             // If the title and tooltip are shown at the same time, remove the title and open the tooltip.
             if (target.dataset.tooltipTemplate || target.dataset.tooltip) {
                 target.title = "";
-                this.openElementsTooltip(target);
+                this.#openElementsTooltip(target);
             }
         } else {
-            this.openElementsTooltip(target);
+            this.#openElementsTooltip(target);
         }
     }
 
@@ -239,19 +362,31 @@ export class TooltipPlugin extends Plugin {
      * Check whether there is a tooltip registered on the event target, and if there is,
      * cleanup it.
      * @param {MouseEvent} ev a "click" event
-     * @private
      */
-    onClick(ev) {
-        if (this.isHelpNode(ev.target)) {
+    #onClick(ev) {
+        if (this.#isHelpNode(ev.target)) {
             ev.preventDefault();
         }
-        this.cleanupTooltip(ev);
+        this.#cleanupTooltip(ev);
     }
 
-    /** @private */
-    cleanupTooltip(ev) {
-        if (this.target == ev.target) {
-            this.cleanup();
+    /**
+     * Checks whether the new target is different from the target that lost
+     * focus, and if so, clean it up.
+     * @param {FocusEvent} ev
+     */
+    #onFocusout(ev) {
+        if (
+            (this.#target === ev.target || this.#target === ev.target.closest(TOOLTIP_SELECTOR)) &&
+            this.#target !== ev.relatedTarget?.closest(TOOLTIP_SELECTOR)
+        ) {
+            this.#cleanup();
+        }
+    }
+
+    #cleanupTooltip(ev) {
+        if (this.#target == ev.target) {
+            this.#cleanup();
         }
     }
 
@@ -261,46 +396,55 @@ export class TooltipPlugin extends Plugin {
      * after a delay.
      *
      * @param {TouchEvent} ev a "touchstart" event
-     * @private
      */
-    onTouchStart(ev) {
-        this.cleanup();
-        const timeoutDelay = this.isHelpNode(ev.target) ? 0 : SHOW_AFTER_DELAY;
-        this.showTimer = window.setTimeout(() => {
-            this.openElementsTooltip(ev.target, true);
+    #onTouchStart(ev) {
+        this.#cleanup();
+        const touch = ev.touches[0];
+        this.#touchStartPosition = touch && { x: touch.clientX, y: touch.clientY };
+        const timeoutDelay = this.#isHelpNode(ev.target) ? 0 : SHOW_AFTER_DELAY;
+        this.#showTimer = window.setTimeout(() => {
+            this.#openElementsTooltip(ev.target, true);
         }, timeoutDelay);
     }
 
-    /** @private */
-    onTouchCancelEnd(ev) {
-        if (this.isHelpNode(ev.target)) {
+    /**
+     * Cancels the tooltip if the touch moved further than a small threshold
+     * since the "touchstart" (e.g. the user is scrolling or dragging).
+     *
+     * @param {TouchEvent} ev a "touchmove" event
+     */
+    #onTouchMove(ev) {
+        const touch = ev.touches[0];
+        if (!this.#touchStartPosition || !touch) {
+            return;
+        }
+        const distance = Math.hypot(
+            touch.clientX - this.#touchStartPosition.x,
+            touch.clientY - this.#touchStartPosition.y
+        );
+        if (distance < TOUCH_MOVE_THRESHOLD) {
+            return;
+        }
+        this.#touchStartPosition = null;
+        window.clearTimeout(this.#showTimer);
+        this.#showTimer = null;
+        this.#cleanup();
+    }
+
+    #onTouchCancelEnd(ev) {
+        if (this.#isHelpNode(ev.target)) {
             ev.preventDefault();
             return;
         }
         if (ev.target.closest(TOOLTIP_SELECTOR_WITH_TITLE)) {
             if (!ev.target.dataset.tooltipTouchTapToShow) {
-                window.clearTimeout(this.showTimer);
-                this.showTimer = null;
-                window.clearTimeout(this.openTooltipTimeout);
-                this.openTooltipTimeout = null;
+                window.clearTimeout(this.#showTimer);
+                this.#showTimer = null;
+                window.clearTimeout(this.#openTooltipTimeout);
+                this.#openTooltipTimeout = null;
             }
         }
     }
 }
 
 services.add(TooltipPlugin);
-
-/**
- * -----------------------------------------------------------------------------
- * @todo owl3 migration
- * temporary - to remove when all use of the tooltip service are removed
- * -----------------------------------------------------------------------------
- */
-export const tooltipService = {
-    dependencies: ["popover"],
-    start() {
-        return usePlugin(TooltipPlugin);
-    },
-};
-
-registry.category("services").add("tooltip", tooltipService);

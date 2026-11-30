@@ -33,7 +33,7 @@ def drop_sequence(code):
         seq.unlink()
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIrSequenceStandard(BaseCase):
     """ A few tests for a 'Standard' (i.e. PostgreSQL) sequence. """
 
@@ -72,7 +72,7 @@ class TestIrSequenceStandard(BaseCase):
         drop_sequence('test_sequence_type')
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIrSequenceNoGap(BaseCase):
     """ Copy of the previous tests for a 'No gap' sequence. """
 
@@ -112,7 +112,7 @@ class TestIrSequenceNoGap(BaseCase):
         drop_sequence('test_sequence_type_2')
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIrSequenceChangeImplementation(BaseCase):
     """ Create sequence objects and change their ``implementation`` field. """
 
@@ -150,7 +150,7 @@ class TestIrSequenceChangeImplementation(BaseCase):
         drop_sequence('test_sequence_type_4')
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIrSequenceGenerate(BaseCase):
     """ Create sequence objects and generate some values. """
 
@@ -256,7 +256,7 @@ class TestIrSequenceGenerate(BaseCase):
             env['ir.sequence'].search([('id', 'not in', cls._sequence_ids)]).unlink()
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIrSequenceInit(common.TransactionCase):
 
     def test_00_read_next_sequence(self):
@@ -441,3 +441,26 @@ class TestIrSequenceDateRangeChangeImplementation(TransactionCase):
         domain = [('code', 'in', ['test_sequence_date_range_3', 'test_sequence_date_range_4'])]
         seqs = self.env['ir.sequence'].search(domain)
         seqs.unlink()
+
+    def test_change_implementation_keeps_next_number(self):
+        """ Changing the implementation of a sequence must keep its next
+            number, and the one of its date ranges, instead of reissuing
+            numbers that were already drawn.
+        """
+        for use_date_range in (False, True):
+            for implementation, new_implementation in [('standard', 'no_gap'), ('no_gap', 'standard')]:
+                with self.subTest(use_date_range=use_date_range, implementation=implementation):
+                    seq = self.env['ir.sequence'].create({
+                        'name': 'test-sequence-implementation',
+                        'implementation': implementation,
+                        'use_date_range': use_date_range,
+                        'padding': 3,
+                    })
+                    numbers = [seq.next_by_id(sequence_date='2024-01-15') for _i in range(3)]
+                    self.assertEqual(numbers, ['001', '002', '003'])
+
+                    seq.implementation = new_implementation
+                    self.assertEqual(seq.next_by_id(sequence_date='2024-01-15'), '004')
+
+                    seq.implementation = implementation
+                    self.assertEqual(seq.next_by_id(sequence_date='2024-01-15'), '005')

@@ -49,13 +49,16 @@ This module contains all the common features of Sales Management and eCommerce.
         "views/sale_menus.xml",  # Last because referencing actions defined in previous files,
         "security/ir.access.csv",
     ],
-    "demo": ["data/product_demo.xml", "data/sale_demo.xml"],
+    "demo": [
+        "data/product_demo.xml",
+        "data/product_pricelist_demo.xml",
+        "data/sale_demo.xml",
+    ],
     "assets": {
         "web.assets_backend": [
             "sale/static/src/scss/sale_onboarding.css",
-            "sale/static/src/scss/services_and_material.scss",
+            "sale/static/src/scss/services_and_material.css",
             "sale/static/src/js/badge_extra_price/*",
-            "sale/static/src/js/sale_action_helper/*",
             "sale/static/src/js/combo_configurator_dialog/*",
             "sale/static/src/scss/sale_order_line_kanban.css",
             "sale/static/src/js/discount_menu_widget.js",
@@ -96,7 +99,7 @@ This module contains all the common features of Sales Management and eCommerce.
         ],
         "web.assets_frontend": [
             "sale/static/src/interactions/**/*",
-            "sale/static/src/scss/sale_portal.scss",
+            "sale/static/src/scss/sale_portal.css",
         ],
         "web.assets_tests": [
             "sale/static/tests/tours/**/*",

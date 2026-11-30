@@ -182,7 +182,7 @@ export class GeneratePrinterData {
     }
 
     generateLineData() {
-        return this.order.lines.map((line) => {
+        return this.order.getOrderlines().map((line) => {
             const productData = { ...line.product_id.raw };
             productData.display_name = line.getFullProductName();
             return {
@@ -238,12 +238,21 @@ export class GeneratePrinterData {
         }
 
         const order = this.order.raw;
-        let amount_return_currency = 0;
-        if (this.order.payment_ids[0]?.isDifferentCurrency) {
-            amount_return_currency = this.order.amount_return * this.order.orderCurrency.rate;
+        let amount_return_currency = false;
+        if (this.order.amount_return && this.order.payment_ids[0]?.isDifferentCurrency) {
+            amount_return_currency = this.formatCurrency(
+                this.order.amount_return * this.order.orderCurrency.rate,
+                this.order.orderCurrency
+            );
         }
         return {
-            order: { ...order, amount_return_currency: amount_return_currency },
+            order: {
+                ...order,
+                amount_return: this.order.amount_return
+                    ? this.formatCurrency(this.order.amount_return)
+                    : false,
+                amount_return_currency: amount_return_currency,
+            },
             config: this.config.raw,
             company: this.company.raw,
             partner: this.order.partner_id ? this.order.partner_id.raw : false,
@@ -284,14 +293,42 @@ export class GeneratePrinterData {
     preparePreparationGroupedData(changes) {
         const dataChanges = changes.data || [];
         if (dataChanges && dataChanges.some((c) => c.group)) {
+            const comboParents = {};
+            const childParentUuids = new Set();
+            for (const change of dataChanges) {
+                if (change.combo_line_ids?.length) {
+                    comboParents[change.uuid] = change;
+                }
+                if (change.combo_parent_uuid) {
+                    childParentUuids.add(change.combo_parent_uuid);
+                }
+            }
+
             const groupedData = dataChanges.reduce((acc, c) => {
-                const { name = "", index = -1 } = c.group || {};
+                if (c.combo_line_ids?.length && childParentUuids.has(c.uuid)) {
+                    return acc;
+                }
+                const { name = "", index = Infinity } = c.group || {};
                 if (!acc[name]) {
                     acc[name] = { name, index, data: [] };
                 }
                 acc[name].data.push(c);
                 return acc;
             }, {});
+
+            for (const group of Object.values(groupedData)) {
+                const seenParents = new Set();
+                for (let i = 0; i < group.data.length; i++) {
+                    const line = group.data[i];
+                    const parentUuid = line.combo_parent_uuid;
+                    if (parentUuid && !seenParents.has(parentUuid) && comboParents[parentUuid]) {
+                        seenParents.add(parentUuid);
+                        group.data.splice(i, 0, { ...comboParents[parentUuid] });
+                        i++;
+                    }
+                }
+            }
+
             changes.groupedData = Object.values(groupedData).sort((a, b) => a.index - b.index);
         }
         return changes;
@@ -366,23 +403,9 @@ export class GeneratePrinterData {
         const order = this.order;
         const override = opts.orderChange;
         let orderChange = override || order.getChanges({ cancelled: opts.cancelled });
-        let reprint = false;
-
+        const reprint = opts.explicitReprint;
         if (!opts.prepOrderLines) {
-            if (
-                !orderChange.addedQuantity.length &&
-                !orderChange.removedQuantity.length &&
-                !orderChange.noteUpdate.length &&
-                !orderChange.internal_note &&
-                !orderChange.general_customer_note &&
-                order.lastPrints.length
-            ) {
-                orderChange = [order.lastPrints.at(-1)];
-                reprint = true;
-            } else {
-                order.pushLastPrints(orderChange);
-                orderChange = [orderChange];
-            }
+            orderChange = [orderChange];
         }
 
         if (reprint && opts.orderDone) {
@@ -415,6 +438,7 @@ export class GeneratePrinterData {
                         preset_time: order.presetDateTime || false,
                         // This is only used to generate a barcode on the preparation ticket.
                         prepTicketBarcode: opts.prepBarcode || false,
+                        customer: order.preset_id ? this.getPresetCustomerInfo() : false,
                     },
                     conditions: {
                         module_pos_restaurant: this.order.config_id.module_pos_restaurant,
@@ -425,5 +449,20 @@ export class GeneratePrinterData {
         }
 
         return receipts;
+    }
+    getPresetCustomerInfo() {
+        const order = this.order;
+        const partner = order.partner_id;
+        const address = partner
+            ? [partner.street, partner.street2, partner.city, partner.zip]
+                  .filter(Boolean)
+                  .join(", ") || false
+            : false;
+        const info = {
+            email: order.email || false,
+            phone: order.mobile || false,
+            address: address,
+        };
+        return Object.values(info).some(Boolean) ? info : false;
     }
 }

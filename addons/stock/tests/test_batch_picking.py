@@ -297,7 +297,7 @@ class TestBatchPicking(TestStockBatchCommon):
             - The other picking must remain assigned (not validated).
         """
         self.env['stock.picking.type'].browse(self.picking_type_in).write({
-            'auto_batch': True,
+            'batch_creation_type': 'auto',
             'batch_group_by_partner': True
         })
         partner = self.env['res.partner'].create({'name': 'Supplier'})
@@ -439,7 +439,7 @@ class TestBatchPicking(TestStockBatchCommon):
             'code': 'outgoing',
             'company_id': self.env.company.id,
             'warehouse_id': warehouse.id,
-            'auto_batch': True,
+            'batch_creation_type': 'auto',
             'batch_group_by_partner': True,
         })
         partner_1 = self.env['res.partner'].create({
@@ -546,11 +546,11 @@ class TestBatchPicking(TestStockBatchCommon):
         })
         warehouse_1.out_type_id.write({
             'reservation_method': 'at_confirm',
-            'auto_batch': True,
+            'batch_creation_type': 'auto',
             'batch_group_by_src_loc': True,
         })
         (warehouse_2.qc_type_id | warehouse_2.store_type_id).write({
-            'auto_batch': True,
+            'batch_creation_type': 'auto',
             'batch_group_by_dest_loc': True,
         })
         self.env['stock.quant']._update_available_quantity(self.productA, warehouse_1.lot_stock_id, 10)
@@ -650,7 +650,7 @@ class TestBatchPicking(TestStockBatchCommon):
         # Create picking type to avoid conflicts with existing pickings with auto-batch enabled grouping by partner.
         warehouse = self.env['stock.warehouse'].search([], limit=1)
         warehouse.out_type_id.write({
-            'auto_batch': True,
+            'batch_creation_type': 'auto',
             'batch_group_by_partner': True,
         })
         partner = self.env['res.partner'].create({'name': 'Lovely product'})
@@ -675,6 +675,55 @@ class TestBatchPicking(TestStockBatchCommon):
         delivery.move_ids.quantity = 1
         self.assertEqual(delivery.state, 'assigned')
         self.assertTrue(delivery.batch_id)
+
+        delivery.batch_id.action_cancel()
+        warehouse.out_type_id.batch_max_pickings = 1
+        delivery_2 = delivery.copy()
+        delivery_2.action_confirm()
+        delivery_2.move_ids.quantity = 1
+        self.assertEqual(len(delivery_2.batch_id.picking_ids), 1)
+
+    def test_auto_batch_skip_batch_with_done_picking(self):
+        """ A picking must not be auto-batched into a batch holding a done picking. """
+        warehouse = self.env['stock.warehouse'].search([], limit=1)
+        warehouse.out_type_id.write({
+            'batch_creation_type': 'auto',
+            'batch_group_by_partner': True,
+        })
+        partner = self.env['res.partner'].create({'name': 'Lovely partner'})
+
+        def create_assigned_delivery():
+            delivery = self.env['stock.picking'].create({
+                'location_id': warehouse.lot_stock_id.id,
+                'location_dest_id': self.customer_location.id,
+                'picking_type_id': warehouse.out_type_id.id,
+                'partner_id': partner.id,
+                'move_ids': [Command.create({
+                    'product_id': self.productA.id,
+                    'product_uom_qty': 1,
+                    'uom_id': self.productA.uom_id.id,
+                    'location_id': warehouse.lot_stock_id.id,
+                    'location_dest_id': self.customer_location.id,
+                })],
+            })
+            delivery.action_confirm()
+            delivery.move_ids.quantity = 1
+            return delivery
+
+        delivery_1 = create_assigned_delivery()
+        delivery_2 = create_assigned_delivery()
+        batch = delivery_1.batch_id
+        self.assertTrue(batch)
+        self.assertEqual(delivery_2.batch_id, batch)
+
+        delivery_1.move_ids.picked = True
+        delivery_1._action_done()
+        self.assertRecordValues(delivery_1, [{'state': 'done', 'batch_id': batch.id}])
+
+        delivery_3 = create_assigned_delivery()
+        self.assertTrue(delivery_3.batch_id)
+        self.assertNotEqual(delivery_3.batch_id, batch)
+        self.assertEqual(batch.picking_ids, delivery_1 | delivery_2)
 
     def test_remove_all_transfers_from_confirmed_batch(self):
         """
@@ -722,7 +771,7 @@ class TestBatchPicking(TestStockBatchCommon):
         """
         self.env['stock.picking.type'].browse(self.picking_type_in).write({
             'auto_show_allocation_report': True,
-            'auto_batch': True,
+            'batch_creation_type': 'auto',
             'batch_group_by_partner': True,
         })
 
@@ -841,6 +890,43 @@ class TestBatchPicking02(TestStockBatchCommon):
             'width': 500,
             'height': 500,
         })
+
+    def test_auto_batch_deliveries_created_by_portal_user(self):
+        """ Deliveries created on behalf of a portal user (e.g. a quotation
+        accepted from the customer portal or an eCommerce order) must be
+        auto-batched like the ones created by an internal user. """
+        self.env['res.config.settings'].create({'group_stock_picking_batch': True}).execute()
+        warehouse = self.env['stock.warehouse'].search([('company_id', '=', self.env.company.id)], limit=1)
+        warehouse.out_type_id.write({
+            'batch_creation_type': 'auto',
+            'batch_group_by_partner': True,
+            'reservation_method': 'at_confirm',
+        })
+        customer = self.env['res.partner'].create({'name': 'Portal Customer'})
+        portal_user = self.env['res.users'].create({
+            'name': 'Portal Customer',
+            'login': 'portal_customer_batch',
+            'partner_id': customer.id,
+            'group_ids': [Command.set(self.env.ref('base.group_portal').ids)],
+        })
+        self.env['stock.quant']._update_available_quantity(self.productA, self.stock_location, 10)
+        customer_location = self.env.ref('stock.stock_location_customers')
+        for origin in ('SO-PORTAL-1', 'SO-PORTAL-2'):
+            self.env['stock.rule'].with_user(portal_user).sudo().run([
+                self.env['stock.rule'].Procurement(
+                    self.productA, 1, self.productA.uom_id, customer_location,
+                    origin, origin, self.env.company,
+                    {'warehouse_id': warehouse, 'partner_id': customer.id},
+                ),
+            ])
+        deliveries = self.env['stock.picking'].search([
+            ('picking_type_id', '=', warehouse.out_type_id.id),
+            ('partner_id', '=', customer.id),
+        ])
+        self.assertEqual(len(deliveries), 2)
+        self.assertEqual(deliveries.mapped('state'), ['assigned', 'assigned'])
+        self.assertTrue(deliveries.batch_id, "The deliveries should have been auto-batched")
+        self.assertEqual(deliveries.batch_id.picking_ids, deliveries)
 
     def test_same_package_several_pickings(self):
         """
@@ -973,7 +1059,7 @@ class TestBatchPicking02(TestStockBatchCommon):
             'company_id': self.env.company.id,
         })
         warehouse.in_type_id.batch_group_by_partner = True
-        warehouse.in_type_id.auto_batch = True
+        warehouse.in_type_id.batch_creation_type = 'auto'
         productA, productB = self.productA, self.productB
         partner = self.env['res.partner'].create({'name': 'Mr. Belougat'})
         pickings = self.env['stock.picking'].create([
@@ -1125,7 +1211,7 @@ class TestBatchPicking02(TestStockBatchCommon):
         """
         warehouse = self.env.ref('stock.warehouse0')
         warehouse.int_type_id.write({
-            'auto_batch': True,
+            'batch_creation_type': 'auto',
             'batch_group_by_destination': True,
         })
         productA, productB = self.productA, self.productB
@@ -1185,10 +1271,10 @@ class TestBatchPicking02(TestStockBatchCommon):
     def test_backorder_batching_4(self):
         """
         Check that pickings are still linked to the batch after validation
-        when backorders are skipped without autobacth
+        when backorders are skipped with manual batch creation
         """
         warehouse = self.env.ref('stock.warehouse0')
-        warehouse.int_type_id.auto_batch = False
+        warehouse.int_type_id.batch_creation_type = 'manual'
         productA, productB = self.productA, self.productB
         partner = self.env['res.partner'].create({'name': 'Mr. Belougat'})
 

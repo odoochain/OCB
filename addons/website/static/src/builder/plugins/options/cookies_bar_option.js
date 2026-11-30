@@ -1,21 +1,19 @@
 import { BuilderAction } from "@html_builder/core/builder_action";
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { registry } from "@web/core/registry";
-
-/**
- * @typedef { Object } CookiesBarOptionShared
- * @property { CookiesBarOptionPlugin['getSavedSelectors'] } getSavedSelectors
- */
 
 export class CookiesBarOptionPlugin extends Plugin {
     static id = "CookiesBarOptionPlugin";
-    static shared = ["getSavedSelectors"];
+    static shared = shared(["getSavedSelectors"]);
     /** @type {import("plugins").WebsiteResources} */
     resources = {
         builder_actions: {
             SelectLayoutAction,
         },
-        immutable_link_selectors: [".o_cookies_bar_text_policy", ".o_cookies_bar_toggle"],
+        properties: {
+            predicate: ".o_cookies_bar_text_policy, .o_cookies_bar_toggle",
+            immutableLink: true,
+        },
     };
 
     setup() {
@@ -86,7 +84,13 @@ export class SelectLayoutAction extends BuilderAction {
     }
     clean({ editingElement }) {
         // See popup_option.xml > Position option
-        const positionClasses = ["s_popup_top", "s_popup_middle", "s_popup_bottom"];
+        const positionClasses = [
+            "s_popup_top",
+            "s_popup_top_left",
+            "s_popup_middle",
+            "s_popup_bottom",
+            "s_popup_bottom_left",
+        ];
         // See popup_option.xml > Size option
         const sizeClasses = ["modal-sm", "modal-lg", "modal-xl", "s_popup_size_full"];
         editingElement.classList.remove(...positionClasses);

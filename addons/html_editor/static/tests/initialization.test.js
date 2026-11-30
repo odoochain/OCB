@@ -387,3 +387,100 @@ describe("Editor config initialization", () => {
         });
     });
 });
+
+describe("table normalization", () => {
+    test("should add the cells missing from a ragged table without altering the spans", async () => {
+        await testEditor({
+            contentBefore: unformat(`
+                <table>
+                    <tbody>
+                        <tr>
+                            <td rowspan="2" colspan="2">A</td>
+                            <td>B</td>
+                        </tr>
+                        <tr>
+                            <td>C</td>
+                        </tr>
+                        <tr>
+                            <td>D</td>
+                        </tr>
+                    </tbody>
+                </table>
+            `),
+            contentAfter: unformat(`
+                <table>
+                    <tbody>
+                        <tr>
+                            <td rowspan="2" colspan="2">A</td>
+                            <td>B</td>
+                        </tr>
+                        <tr>
+                            <td>C</td>
+                        </tr>
+                        <tr>
+                            <td>D</td>
+                            <td><p><br></p></td>
+                            <td><p><br></p></td>
+                        </tr>
+                    </tbody>
+                </table>
+            `),
+        });
+    });
+
+    test("should add the header cells missing from a ragged table", async () => {
+        await testEditor({
+            contentBefore: unformat(`
+                <table>
+                    <tbody>
+                        <tr>
+                            <th class="o_table_header">Second Header</th>
+                        </tr>
+                        <tr>
+                            <td>Content Cell</td>
+                            <td>Content Cell</td>
+                        </tr>
+                    </tbody>
+                </table>
+            `),
+            contentAfter: unformat(`
+                <table>
+                    <tbody>
+                        <tr>
+                            <th class="o_table_header"><p><br></p></th>
+                            <th class="o_table_header">Second Header</th>
+                        </tr>
+                        <tr>
+                            <td>Content Cell</td>
+                            <td>Content Cell</td>
+                        </tr>
+                    </tbody>
+                </table>
+            `),
+        });
+    });
+
+    test("should add the cells missing from the first and the last rows", async () => {
+        await testEditor({
+            contentBefore: unformat(
+                `<table><tbody><tr><td>B</td></tr><tr><td>C</td><td>D</td></tr><tr><td>E</td></tr></tbody></table>`
+            ),
+            contentAfter: unformat(
+                `<table><tbody><tr><td><p><br></p></td><td>B</td></tr><tr><td>C</td><td>D</td></tr><tr><td>E</td><td><p><br></p></td></tr></tbody></table>`
+            ),
+        });
+    });
+});
+
+describe("empty inline fields", () => {
+    test("should fill empty inline fields on editor setup and clean them on save", async () => {
+        await testEditor({
+            contentBefore:
+                '<p>ab<span class="oe_unremovable" data-oe-field="name"></span>cd<span class="oe_unremovable" data-oe-field="description">ef</span></p>',
+            contentBeforeEdit:
+                '<p>ab<span class="oe_unremovable" data-oe-field="name" data-oe-zws-empty-inline="">\u200B</span>cd<span class="oe_unremovable" data-oe-field="description">ef</span></p>',
+            contentAfter:
+                '<p>ab<span class="oe_unremovable" data-oe-field="name"></span>cd<span class="oe_unremovable" data-oe-field="description">ef</span></p>',
+        });
+    });
+});

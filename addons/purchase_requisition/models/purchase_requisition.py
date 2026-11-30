@@ -110,11 +110,6 @@ class PurchaseRequisition(models.Model):
             requisition.name = self.env['ir.sequence'].with_company(requisition.company_id).next_by_code(code)
         return res
 
-    def unlink(self):
-        # Draft requisitions could have some requisition lines.
-        self.line_ids.unlink()
-        return super().unlink()
-
     def action_cancel(self):
         # try to set all associated quotations to cancel state
         for requisition in self:
@@ -262,7 +257,10 @@ class PurchaseRequisitionLine(models.Model):
             seller_info = line.product_id._select_seller(
                 partner_id=line.requisition_id.vendor_id, quantity=line.product_qty,
                 date=line.requisition_id.date_start, uom_id=line.uom_id)
-            line.price_unit = seller_info['price'] if seller_info else line.product_id.standard_price
+            if seller_info:
+                line.price_unit = seller_info['uom_id']._compute_price(seller_info['price'], line.uom_id)
+            else:
+                line.price_unit = line.product_id.standard_price
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -290,6 +288,14 @@ class PurchaseRequisitionLine(models.Model):
         if vals.get('display_type'):
             vals = dict(vals, **self._get_display_line_vals())
         res = super().write(vals)
+        if 'product_id' in vals or 'uom_id' in vals:
+            # Keep the SupplierInfo in line with the product and the unit its price is expressed in
+            for line in self.filtered('supplier_info_ids'):
+                line.supplier_info_ids.sudo().write({
+                    'product_id': line.product_id.id,
+                    'product_tmpl_id': line.product_id.product_tmpl_id.id,
+                    'uom_id': line.uom_id.id,
+                })
         if 'price_unit' not in vals:
             return res
         if vals['price_unit'] <= 0.0 and any(
@@ -309,10 +315,10 @@ class PurchaseRequisitionLine(models.Model):
             'price_unit': 0.0,
         }
 
-    def unlink(self):
+    def _delete_extra(self):
+        yield from super()._delete_extra()
         to_unlink = self.filtered(lambda r: r.requisition_id.state not in ['draft', 'cancel', 'done'])
-        to_unlink.supplier_info_ids.unlink()
-        return super().unlink()
+        yield to_unlink.supplier_info_ids
 
     def _create_supplier_info(self):
         self.ensure_one()

@@ -37,11 +37,11 @@ class TestEmailParsing(MailCommon):
 
                 self.assertEqual(len(extracted_mail['attachments']), 1)
                 attachment = extracted_mail['attachments'][0]
+                message_id = extracted_mail['message_id']
                 self.assertEqual(attachment.fname, 'scan_soraya.lernout_1691652648.pdf')
                 self.assertEqual(attachment.content, test_mail_data.PDF_PARSED)
                 self.assertEqual(capture.output, [
-                    ("WARNING:odoo.addons.mail.models.mail_thread:Message containing an unexpected "
-                    f"Content-Type '{content_type}', assuming 'application/octet-stream'"),
+                    Like(f"...Message {message_id!r} containing an unexpected Content-Type '{content_type}', assuming 'application/octet-stream'..."),
                 ])
 
     def test_message_parse_body(self):
@@ -100,8 +100,9 @@ class TestEmailParsing(MailCommon):
         mail_with_aliased_mime = self.format(test_mail_data.MAIL_PDF_MIME_TEMPLATE, pdf_mime="pdf")
         with self.assertLogs('odoo.addons.mail.models.mail_thread') as log_catcher:
             res_alias = self.env['mail.thread'].message_parse(self.from_string(mail_with_aliased_mime))
+        message_id = res_alias['message_id']
         self.assertEqual(log_catcher.output, [
-                    Like("...Message containing an unexpected Content-Type 'pdf', assuming 'application/octet-stream'..."),
+                    Like(f"...Message {message_id!r} containing an unexpected Content-Type 'pdf', assuming 'application/octet-stream'..."),
                 ])
         self.assertEqual(res_alias['attachments'][0].content, test_mail_data.PDF_PARSED, "Attachment with aliased Content-Type: pdf must parse without error")
 
@@ -127,12 +128,13 @@ class TestEmailParsing(MailCommon):
                     res = self.env['mail.thread'].message_parse(received_mail)
 
                 [attachment] = res['attachments']
+                message_id = res['message_id']
                 self.assertEqual(
                     attachment.content, test_mail_data.PDF_PARSED,
                     f"Attachment with Content-Type: {mime_type} must not be corrupted",
                 )
                 self.assertEqual(log_catcher.output, [
-                    Like(f"...Message containing an unexpected Content-Type '{mime_type}', assuming 'application/octet-stream'..."),
+                    Like(f"...Message {message_id!r} containing an unexpected Content-Type '{mime_type}', assuming 'application/octet-stream'..."),
                 ])
 
     def test_message_parse_bugs(self):
@@ -195,6 +197,24 @@ class TestEmailParsing(MailCommon):
         mail = self.format(test_mail_data.MAIL_TEMPLATE_PLAINTEXT, email_from='"Sylvie Lelitre" <test.sylvie.lelitre@agrolait.com>', to=f'generic@{self.alias_domain}')
         res = self.env['mail.thread'].message_parse(self.from_string(mail))
         self.assertIn('<pre>\nPlease call me as soon as possible this afternoon!\n\n--\nSylvie\n</pre>', res['body'])
+
+    def test_message_parse_without_content_type(self):
+        received_mail = self.from_string(
+            self.format(
+                test_mail_data.MAIL_TEMPLATE_WITHOUT_CONTENT_TYPE,
+                email_from='"Sylvie Lelitre" <test.sylvie.lelitre@agrolait.com>',
+                to=f'generic@{self.alias_domain}',
+            ),
+        )
+        with self.assertLogs("odoo.addons.mail.models.mail_thread", level="WARNING") as log_catcher:
+            res = self.env['mail.thread'].message_parse(received_mail)
+
+        [attachment] = res['attachments']
+        message_id = res['message_id']
+        self.assertEqual(attachment.content, test_mail_data.PDF_PARSED)
+        self.assertEqual(log_catcher.output, [
+            Like(f"...Message {message_id!r} has no Content-Type, assuming 'application/octet-stream'"),
+        ])
 
     def test_message_parse_xhtml(self):
         # Test that the parsing of XHTML mails does not fail
@@ -1323,54 +1343,6 @@ class TestMailgateway(MailGatewayCommon):
         self.assertFalse(record)
         self.assertEqual(self.partner_1.message_bounce, 0)
         self.assertEqual(self.test_record.message_bounce, 2)
-
-    @mute_logger('odoo.addons.mail.models.mail_thread', 'odoo.models.unlink')
-    def test_message_process_bounce_records_channel(self):
-        """ Test blacklist allow to multi-bounce and auto update of discuss.channel """
-        other_record = self.env['mail.test.gateway'].create({
-            'email_from': f'Another name <{self.partner_1.email}>'
-        })
-        yet_other_record = self.env['mail.test.gateway'].create({
-            'email_from': f'Yet Another name <{self.partner_1.email.upper()}>'
-        })
-        test_channel = self.env['discuss.channel'].create({
-            'name': 'Test',
-            'channel_partner_ids': [(4, self.partner_1.id)],
-            'group_public_id': None,
-        })
-        self.fake_email.write({
-            'model': 'discuss.channel',
-            'res_id': test_channel.id,
-        })
-        self.assertIn(self.partner_1, test_channel.channel_partner_ids)
-        self.assertEqual(self.partner_1.message_bounce, 0)
-        self.assertEqual(other_record.message_bounce, 0)
-        self.assertEqual(yet_other_record.message_bounce, 0)
-
-        extra = self.fake_email.message_id
-        for _i in range(10):
-            record = self.format_and_process(
-                test_mail_data.MAIL_BOUNCE, f'A third name <{self.partner_1.email}>',
-                f'groups@{self.alias_domain}',
-                subject='Undelivered Mail Returned to Sender',
-                extra=extra)
-            self.assertFalse(record)
-        self.assertEqual(self.partner_1.message_bounce, 10)
-        self.assertEqual(self.test_record.message_bounce, 0)
-        self.assertEqual(other_record.message_bounce, 10)
-        self.assertEqual(yet_other_record.message_bounce, 10)
-        # MAX_BOUNCE_LIMIT in discuss_channel is set to 10,
-        # If this partner exceeds the limit, remove them from the channel.
-        self.assertNotIn(self.partner_1, test_channel.channel_partner_ids)
-
-        # On a new successful incoming email, the partner bounce counter should be reset.
-        self.format_and_process(
-            MAIL_TEMPLATE, self.partner_1.email_formatted,
-            f'groups@{self.alias_domain}',
-            subject='Test Working Email Subject',
-            extra=f'In-Reply-To:\r\n\t{self.fake_email.message_id}\n',
-        )
-        self.assertEqual(self.partner_1.message_bounce, 0)
 
     @mute_logger('odoo.addons.mail.models.mail_thread')
     def test_message_process_bounce_records_partner(self):

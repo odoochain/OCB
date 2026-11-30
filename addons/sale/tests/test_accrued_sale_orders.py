@@ -190,14 +190,13 @@ class TestAccruedSaleOrders(TestSaleCommon):
             "active_id": self.sale_order.id,
             "default_journal_id": self.company_data["default_journal_sale"].id,
         }
-        payment_params = {"advance_payment_method": "percentage", "amount": 50.0}
+        payment_params = {"advance_payment_method": "downpayment", "percentage": 50.0}
         downpayment = (
             self.env["sale.advance.payment.inv"].with_context(so_context).create(payment_params)
         )
         invoice = downpayment._create_invoices(self.sale_order)
         invoice.invoice_date = self.wizard.date
         invoice.action_post()
-        self.wizard.create_entries()
         self.assertFalse(self.wizard.display_amount)
         self.assertRecordValues(
             self.env["account.move"].search(self.wizard.create_entries()["domain"]).line_ids,

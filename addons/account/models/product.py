@@ -7,7 +7,7 @@ from odoo.tools import format_amount, frozendict
 from odoo.tools.misc import split_every
 from odoo.tools.constants import IN_MAX
 
-ACCOUNT_DOMAIN = "[('account_type', 'not in', ('asset_receivable','liability_payable','asset_cash','liability_credit_card','off_balance'))]"
+ACCOUNT_DOMAIN = [('account_type', 'not in', ('asset_receivable', 'liability_payable', 'asset_cash', 'liability_credit_card', 'off_balance'))]
 
 
 class ProductCategory(models.Model):
@@ -102,7 +102,7 @@ class ProductTemplate(models.Model):
     account_tag_ids = fields.Many2many(
         string="Account Tags",
         comodel_name='account.account.tag',
-        domain="[('applicability', '=', 'products')]",
+        ui_domain="[('applicability', '=', 'products')]",
         help="Tags to be set on the base and tax journal items created for this product.")
     fiscal_country_codes = fields.Char(compute='_compute_fiscal_country_codes')
     valuation = fields.Selection(
@@ -132,17 +132,17 @@ class ProductTemplate(models.Model):
             # Copy: some overrides mutate the returned dict in place (e.g. `mrp_account`, `l10n_de`).
             return dict(cache[key])
 
-        stock_valuation = self._get_category_account('property_stock_valuation_account_id')\
-            or (self.company_id or self.env.company).account_stock_valuation_id
+        stock_valuation = self._get_category_account('property_stock_valuation_account_id', 'account_stock_valuation_id')
         cache[key] = {
             'income': (
                 self.property_account_income_id
                 or self._get_category_account('property_account_income_categ_id', 'income_account_id')
-            ), 'expense': (
+            ),
+            'expense': (
                 self.property_account_expense_id
-                or self._get_category_account('property_account_expense_categ_id')
-                or (self.company_id or self.env.company).expense_account_id
-            ), 'stock_valuation': stock_valuation,
+                or self._get_category_account('property_account_expense_categ_id', 'expense_account_id')
+            ),
+            'stock_valuation': stock_valuation,
             'stock_variation': stock_valuation.account_stock_variation_id,
         }
         return dict(cache[key])
@@ -160,7 +160,7 @@ class ProductTemplate(models.Model):
                 return account
             categ = categ.parent_id
         if company_field:
-            return (self.company_id or self.env.company)[company_field]
+            return (self.company_id or self.env.company).sudo()[company_field].with_env(self.env)
         return self.env['account.account']
 
     def get_product_accounts(self, fiscal_pos=None):
@@ -300,9 +300,15 @@ class ProductTemplate(models.Model):
         # the other companies default taxes which the user may not have access to.
         other_companies = self.env['res.company'].sudo().search(['!', ('id', 'child_of', self.env.companies.ids)])
         if other_companies and products:
-            products_without_company = products.filtered(lambda p: not p.company_id).sudo()
+            products_without_company = products.filtered(lambda p: not p.company_id and p.type != 'combo').sudo()
             products_without_company._force_default_tax(other_companies)
         return products
+
+    def write(self, vals):
+        res = super().write(vals)
+        if vals.get('type') == 'combo':
+            self.sudo().write({'taxes_id': [Command.clear()], 'supplier_taxes_id': [Command.clear()]})
+        return res
 
     def _get_list_price(self, price):
         """ Get the product sales price from a public price based on taxes defined on the product """
@@ -356,7 +362,7 @@ class ProductProduct(models.Model):
     def _get_tax_included_unit_price(self, company, currency, document_date, document_type,
         is_refund_document=False, product_uom=None, product_currency=None,
         product_price_unit=None, product_taxes=None, fiscal_position=None,
-        document_tax_mode=None,
+        document_tax_mode=None, partner=None, qty=None,
     ):
         """ Helper to get the price unit from different models.
             This is needed to compute the same unit price in different models (sale order, account move, etc.) with same parameters.
@@ -379,7 +385,16 @@ class ProductProduct(models.Model):
             if document_type == 'sale':
                 product_price_unit = product.with_company(company).lst_price
             elif document_type == 'purchase':
-                product_price_unit = product.with_company(company).standard_price
+                supplier_info = product.with_company(company)._get_filtered_sellers(
+                    partner_id=partner,
+                    quantity=qty,
+                    date=document_date,
+                    uom_id=product_uom,
+                )[:1] if partner else False
+                if supplier_info:
+                    product_price_unit = supplier_info.currency_id._convert(supplier_info.price_discounted, product_currency, company, document_date, round=False)
+                else:
+                    product_price_unit = product.with_company(company).standard_price
             else:
                 return 0.0
         if product_taxes is None:

@@ -30,7 +30,7 @@ class SaleOrderTemplate(models.Model):
 
     mail_template_id = fields.Many2one(
         comodel_name="mail.template",
-        string="Confirmation Mail",
+        string="Confirmation Email",
         domain=[("model", "=", "sale.order")],
         help="This e-mail template will be sent on confirmation. Leave empty to send nothing.",
     )
@@ -283,12 +283,13 @@ class SaleOrderTemplate(models.Model):
             }),
             Command.create({
                 "product_id": self.env.ref("product.product_product_4c").id,
-                "product_uom_qty": 25,
+                "product_uom_qty": 24,
             }),
-            Command.create({"product_id": acoustic_bloc_screen_product.id, "product_uom_qty": 25}),
+            Command.create({"product_id": acoustic_bloc_screen_product.id, "product_uom_qty": 24}),
             Command.create({
                 "product_id": self.env.ref("product.product_delivery_01").id,
-                "product_uom_qty": 25,
+                "product_uom_qty": 4,
+                "product_uom_id": self.env.ref("uom.product_uom_pack_6").id,
             }),
             Command.create({
                 "name": self.env._("Options"),
@@ -323,23 +324,6 @@ class SaleOrderTemplate(models.Model):
         ]
 
     # === PUBLIC ===#
-
-    @api.model
-    def get_section_templates(self, company_id):
-        """Return section templates created by the current user for the given company and its
-        accessible branches.
-
-        :param int company_id: ID of the company to fetch templates for
-        :return: Section templates
-        :rtype: list[dict]
-        """
-        company = self.env["res.company"].browse(company_id)
-        domain = (
-            Domain("template_type", "=", "section")
-            & Domain("user_has_access", "=", True)
-            & self._check_company_domain(company)
-        )
-        return self.search_read(domain, fields=["id", "name", "create_uid"], load="")
 
     def prepare_section_template_order_lines(
         self, order_changes, fiscal_position_id, company_id, currency_id, fields_spec
@@ -393,11 +377,6 @@ class SaleOrderTemplate(models.Model):
     def _get_catalog_currency(self):
         self.ensure_one()
         return self.currency_id or self.company_id.currency_id or self.env.company.currency_id
-
-    def _get_product_catalog_domain(self):
-        return super()._get_product_catalog_domain() & Domain(
-            self.env["sale.order.template.line"]._product_id_domain()
-        )
 
     def _show_prices(self) -> bool:
         return False

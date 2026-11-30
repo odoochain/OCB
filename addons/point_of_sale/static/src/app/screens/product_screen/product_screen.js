@@ -17,6 +17,7 @@ import {
     signal,
     usePlugin,
 } from "@odoo/owl";
+import { SoundEffectsPlugin } from "@mail/core/common/sound_effects_plugin";
 import { PosNumberBufferPlugin } from "@point_of_sale/app/plugins/pos_number_buffer_plugin";
 import { CategorySelector } from "@point_of_sale/app/components/category_selector/category_selector";
 import { Input } from "@point_of_sale/app/components/inputs/input/input";
@@ -108,7 +109,7 @@ export class ProductScreen extends Component {
         });
 
         this.barcodeReader = useService("barcode_reader");
-        this.sound = useService("mail.sound_effects");
+        this.soundEffects = usePlugin(SoundEffectsPlugin);
 
         useBarcodeReader({
             product: this._barcodeProductAction.bind(this),
@@ -216,9 +217,9 @@ export class ProductScreen extends Component {
 
     getNumpadButtons() {
         const colorClassMap = {
-            [this.env.services.localization.decimalPoint]: "o_colorlist_item_numpad_color_6",
-            Backspace: "o_colorlist_item_numpad_color_1",
-            "-": "o_colorlist_item_numpad_color_3",
+            [this.env.services.localization.decimalPoint]: "o_colorlist_numpad o_colorlist_color_6",
+            Backspace: "o_colorlist_numpad o_colorlist_color_1",
+            "-": "o_colorlist_numpad o_colorlist_color_3",
         };
 
         const order = this.currentOrder;
@@ -237,21 +238,20 @@ export class ProductScreen extends Component {
                 value: "discount",
                 text: _t("%"),
                 disabled:
-                    !this.pos.config.manual_discount ||
-                    !this.pos.accessRight.disableLinediscount ||
+                    this.pos.accessRight.disableLinediscount ||
                     order?.getSelectedOrderline()?.isServiceFeeLine(),
             },
             {
                 value: "price",
                 text: _t("Price"),
                 disabled:
-                    !this.pos.accessRight.disablePriceButton ||
+                    this.pos.accessRight.disablePriceButton ||
                     order?.getSelectedOrderline()?.isPartOfCombo(),
             },
             {
                 ...BACKSPACE,
                 disabled:
-                    !this.pos.accessRight.disableBackSpaceButton &&
+                    this.pos.accessRight.disableBackSpaceButton &&
                     !order.getSelectedOrderline()?.isDirty(),
             },
         ]).map((button) => ({
@@ -361,11 +361,11 @@ export class ProductScreen extends Component {
     async _barcodeProductAction(code) {
         const product = await this._getProductByBarcode(code);
         if (!product) {
-            this.sound.play("scan-error");
+            this.soundEffects.play("scan-error");
             this.barcodeReader.showNotFoundNotification(code);
             return;
         }
-        this.sound.play("beep");
+        this.soundEffects.play("beep");
 
         if (!(await this.pos.canAddProductToCurrentOrder(product.product_tmpl_id))) {
             return;
@@ -395,13 +395,13 @@ export class ProductScreen extends Component {
     async _barcodePartnerAction(code) {
         const partner = await this._getPartnerByBarcode(code);
         if (partner) {
-            this.sound.play("beep");
+            this.soundEffects.play("beep");
             if (this.currentOrder.getPartner() !== partner) {
                 this.pos.setPartnerToCurrentOrder(partner);
             }
             return;
         }
-        this.sound.play("scan-error");
+        this.soundEffects.play("scan-error");
         this.barcodeReader.showNotFoundNotification(code);
     }
     _barcodeDiscountAction(code) {
@@ -422,13 +422,13 @@ export class ProductScreen extends Component {
         const product = await this._getProductByBarcode(productBarcode);
 
         if (!product) {
-            this.sound.play("scan-error");
+            this.soundEffects.play("scan-error");
             this.barcodeReader.showNotFoundNotification(
                 parsed_results.find((element) => element.type === "product")
             );
             return;
         }
-        this.sound.play("beep");
+        this.soundEffects.play("beep");
 
         if (!(await this.pos.canAddProductToCurrentOrder(product.product_tmpl_id))) {
             return;
@@ -442,6 +442,14 @@ export class ProductScreen extends Component {
             product.uom_id.id == qty.rule.associated_uom_id[0]
         ) {
             vals.qty = qty.value;
+        } else {
+            const uoms = this.pos.models["product.uom"];
+            const packaging =
+                uoms.getBy("barcode", productBarcode.code) ||
+                uoms.getBy("barcode", productBarcode.code.replace(/^0+/, ""));
+            if (packaging) {
+                vals.qty = packaging.uom_id.factor / product.product_tmpl_id.uom_id.factor;
+            }
         }
 
         const line = await this.pos.addLineToCurrentOrder(

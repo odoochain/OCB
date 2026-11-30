@@ -4,7 +4,7 @@ from odoo.tests import common, patch, tagged
 from odoo.tools import frozendict
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestCompanyCheck(common.TransactionCase):
 
     @classmethod
@@ -33,7 +33,7 @@ class TestCompanyCheck(common.TransactionCase):
         })
         cls.test_user = cls.env['res.users'].create({
             'name': 'Test',
-            'login': 'test',
+            'login': 'test user',
             'company_id': cls.company_a.id,
             'company_ids': (cls.company_a | cls.company_c).ids,
         })

@@ -12,8 +12,10 @@ import {
     MENU_ACTIVE_IDS,
 } from "@mail/../tests/mail_test_helpers";
 
+import { PEEK_DELAY } from "@mail/utils/common/hooks";
+
 import { describe, expect, test, tick } from "@odoo/hoot";
-import { waitFor } from "@odoo/hoot-dom";
+import { advanceTime, hover, waitFor, waitForNone } from "@odoo/hoot-dom";
 
 import { rpc } from "@web/core/network/rpc";
 import { Command, mockService, onRpc, serverState } from "@web/../tests/web_test_helpers";
@@ -46,27 +48,27 @@ test("Show looking for help in the sidebar", async () => {
     await start();
     await openDiscuss(MENU_ACTIVE_IDS.LIVECHAT);
     await click("button:text('Help Needed')");
-    await contains(".o-mail-MessagingMenuItem:has(:text(bob))");
+    await waitFor(".o-mail-MessagingMenuItem:has(:text(bob)):count(1)");
     await waitForChannels(["im_livechat.looking_for_help"]);
     await rpc("/im_livechat/session/update_status", {
         channel_id: bobChannelId,
         livechat_status: "in_progress",
     });
-    await contains(".o-mail-MessagingMenuItem:has(:text(bob))", { count: 0 });
+    await waitForNone(".o-mail-MessagingMenuItem:has(:text(bob))");
     await rpc("/im_livechat/session/update_status", {
         channel_id: bobChannelId,
         livechat_status: "need_help",
     });
     await click(".o-mail-NotificationItem:has(:text(bob))");
-    await contains(".o-mail-NotificationItem.o-active:has(:text(bob))");
+    await waitFor(".o-mail-NotificationItem.o-active:has(:text(bob)):count(1)");
     await waitForChannels([`discuss.channel_${bobChannelId}`]);
     await rpc("/im_livechat/session/update_status", {
         channel_id: bobChannelId,
         livechat_status: "in_progress",
     });
-    await contains(".o-livechat-LivechatStatusSelection .o-inProgress.active");
+    await waitFor(".o-livechat-LivechatStatusSelection .o-inProgress.active:count(1)");
     await click("button:text('All')");
-    await contains(".o-mail-MessagingMenuItem:has(:text(bob))");
+    await waitFor(".o-mail-MessagingMenuItem:has(:text(bob)):count(1)");
 });
 
 test("Show join button when help is required and self is not a member", async () => {
@@ -90,11 +92,11 @@ test("Show join button when help is required and self is not a member", async ()
     await contains(".o-livechat-LivechatStatusSelection .active", { text: "Looking for help" });
     await click("button[name='join-channel']");
     await contains(".o-livechat-LivechatStatusSelection .active", { text: "In progress" });
-    await contains("button[name='join-livechat-needing-help']", { count: 0 });
+    await waitForNone("button[name='join-livechat-needing-help']");
     await click(".o-livechat-LivechatStatusSelection button", { text: "Looking for help" });
     await contains(".o-livechat-LivechatStatusSelection .active", { text: "Looking for help" });
     // Now that we are members, the button is not shown, even if help is required.
-    await contains("button[name='join-channel']", { count: 0 });
+    await waitForNone("button[name='join-channel']");
 });
 
 test("Show notification when joining a channel that already received help", async () => {
@@ -201,4 +203,37 @@ test("Expertise matching hint is shown in the sidebar when chat is looking for h
     await waitFor(
         ".o-mail-MessagingMenuItem:has(:text(jane)):not(:has([title='Relevant to your expertise']))"
     );
+});
+
+test("Preview of a chat looking for help shows its topic", async () => {
+    const pyEnv = await startServer();
+    pyEnv["res.users"].write([serverState.userId], {
+        group_ids: pyEnv["res.groups"]
+            .search_read([["id", "=", serverState.groupLivechatId]])
+            .map(({ id }) => id),
+    });
+    const bobPartnerId = pyEnv["res.partner"].create({
+        name: "bob",
+        user_ids: [Command.create({ name: "bob" })],
+    });
+    const bobChannelId = pyEnv["discuss.channel"].create({
+        channel_type: "livechat",
+        channel_member_ids: [],
+        description: "Delivery delayed",
+        livechat_status: "need_help",
+    });
+    pyEnv["discuss.channel.member"].create({
+        channel_id: bobChannelId,
+        partner_id: bobPartnerId,
+        livechat_member_type: "visitor",
+    });
+    await start();
+    await openDiscuss(MENU_ACTIVE_IDS.LIVECHAT);
+    await click("button:text('Help needed')");
+    await waitFor(
+        ".o-mail-MessagingMenuItem:has(:text(bob)) span:text('Delivery delayed'):not([title]):count(1)"
+    );
+    await hover(".o-mail-MessagingMenuItem:has(:text(bob)) .o-mail-NotificationItem");
+    await advanceTime(PEEK_DELAY);
+    await waitFor(".o-mail-ThreadPreview-livechatTopic:text('Delivery delayed'):count(1)");
 });

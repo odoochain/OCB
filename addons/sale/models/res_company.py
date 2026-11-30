@@ -40,9 +40,9 @@ class ResCompany(models.Model):
         default=1.0,
         help="The percentage of the amount needed to be paid to confirm quotations.",
     )
-    display_product_images_on_so = fields.Boolean(string="Display Product Images")
+    display_product_images_on_so = fields.Boolean(string="Product Images")
     quotation_validity_days = fields.Integer(
-        string="Default Quotation Validity",
+        string="Quotation Validity",
         default=30,
         help="Days between quotation proposal and expiration."
         " 0 days means automatic expiration is disabled",
@@ -127,6 +127,7 @@ class ResCompany(models.Model):
         extra_domain = Domain([
             ('company_id', '=', self.id),
             ('product_id.is_storable', '=', True),
+            ('product_id.valuation', '=', 'real_time'),
         ])
         order_lines = self.env['sale.order.line']._get_accrual_line_ids(date=date, extra_domain=extra_domain)
         candidates['invoice_to_be_issued'] = order_lines.filtered(lambda l: l.amount_to_invoice_at_date > 0)

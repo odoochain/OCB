@@ -21,6 +21,7 @@ import { extractFieldsFromArchInfo } from "@web/model/relational_model/utils";
 import { onWillRender, render, useLayoutEffect, useSubEnv } from "@web/owl2/utils";
 import { useSetupAction } from "@web/search/action_hook";
 import { ActionMenus, STATIC_ACTIONS_GROUP_NUMBER } from "@web/search/action_menus/action_menus";
+import { CogMenu } from "@web/search/cog_menu/cog_menu";
 import { Layout } from "@web/search/layout";
 import { usePager } from "@web/search/pager_hook";
 import { OfflineSearchBar } from "@web/search/search_bar/offline_search_bar";
@@ -34,8 +35,11 @@ import { ViewButton } from "@web/views/view_button/view_button";
 import { executeButtonCallback, useViewButtons } from "@web/views/view_button/view_button_hook";
 import { SelectionBox } from "@web/views/view_components/selection_box";
 import { useDeleteRecords, useExportRecords } from "@web/views/view_hook";
-import { ListCogMenu } from "./list_cog_menu";
 import { ListConfirmationDialog } from "./list_confirmation_dialog";
+import {
+    FormStatusIndicator,
+    useStatusIndicator,
+} from "@web/views/form/form_status_indicator/form_status_indicator";
 
 // -----------------------------------------------------------------------------
 
@@ -49,9 +53,10 @@ export class ListController extends Component {
         MultiRecordViewButton,
         SearchBar,
         OfflineSearchBar,
-        CogMenu: ListCogMenu,
+        CogMenu,
         DropdownItem,
         SelectionBox,
+        FormStatusIndicator,
     };
     props = useProps({
         ...standardViewProps,
@@ -200,6 +205,12 @@ export class ListController extends Component {
             this.getExportableFields()
         );
         this.deleteRecordsWithConfirmation = useDeleteRecords(this.model);
+
+        this.statusIndicator = useStatusIndicator(this.model, {
+            save: () => this.onClickSave(),
+            discard: () => this.onClickDiscard(),
+            getRecord: () => this.model.root.editedRecord,
+        });
     }
 
     get modelParams() {
@@ -365,7 +376,7 @@ export class ListController extends Component {
             if (!(list instanceof DynamicRecordList)) {
                 throw new Error("List should be a DynamicRecordList");
             }
-            await list.leaveEditMode();
+            await list.leaveEditMode({ canAbandon: false });
             if (!list.editedRecord) {
                 await (group || list).addNewRecord(this.editable === "top");
             }

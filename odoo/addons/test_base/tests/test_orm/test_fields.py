@@ -11,8 +11,8 @@ from PIL import Image
 from odoo import Command, fields, models
 from odoo.exceptions import AccessError, MissingError, UserError, ValidationError
 from odoo.fields import Domain
-from odoo.tests import TransactionCase, tagged, users
-from odoo.tools import BinaryBytes, float_repr, mute_logger
+from odoo.tests import TransactionCase, new_test_user, tagged, users
+from odoo.tools import BinaryBytes, float_repr, mute_logger, sql
 from odoo.tools.image import binary_to_image, image_data_uri
 
 from .test_domain_expression import TransactionExpressionCase
@@ -85,7 +85,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
             cat.search([], order='zzz')
 
         with self.assertRaisesRegex(ValueError, 'Invalid field'):
-            cat.read(['zzz'])
+            cat.fetch(['zzz'])
 
         with self.assertRaisesRegex(ValueError, 'Invalid field'):
             cat.create({'name': 'Foo', 'zzz': 42})
@@ -1456,6 +1456,71 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
                 self.assertEqual(foo.search([('id', 'in', foo.ids), ('bar_id', 'ilike', 'A')]), foo)
                 self.assertEqual(foo.search([('id', 'in', foo.ids), ('bar_alias', 'ilike', 'A')]), foo)
 
+    def test_25_related_x2many_null(self):
+        # an empty x2many gives a falsy related value, like an empty many2one,
+        # so searching for null must match it
+        Foo = self.env['test_orm.related_foo']
+        foo_empty = Foo.create({'name': 'empty'})
+        foo_a = Foo.create({'name': 'a', 'bar_ids': [Command.create({'name': 'a'})]})
+        self.env['test_orm.related'].create({'name': 'a', 'foo_id': foo_a.id})
+
+        for fname in ('foo_names', 'bar_names'):
+            with self.subTest(fname=fname):
+                self.assertEqual(self._search(Foo, [(fname, '=', False)]), foo_empty)
+
+    def test_25_related_inverse_value(self):
+        """ after inverting a related field, its value must be the value of the
+        target field, as computed by the related field """
+        # non-stored: 'priority' is inherited from test_orm.message, whose
+        # write() forces priority to 5
+        email = self.env['test_orm.emailmessage'].create({'body': 'Hello'})
+        email.priority = 4
+        self.assertEqual(email.message.priority, 5)
+        self.assertEqual(email.priority, 5)
+
+        email.invalidate_recordset(['priority'])
+        self.assertEqual(email.priority, 5)
+
+        # stored: the target's value must end up in database, as the field is
+        # not recomputed after its inverse
+        record = self.env['test_orm.related'].create({'message': email.message.id})
+        record.message_priority = 3
+        self.assertEqual(record.message_priority, 5)
+
+        record.flush_recordset(['message_priority'])
+        self.env.invalidate_all()
+        self.assertEqual(record.message_priority, 5)
+
+    def test_25_related_inverse_empty_path(self):
+        """ assigning a related field whose path is empty leaves the null value,
+        as computed by the related field """
+        # non-stored, on records with and without target
+        discussion = self.env['test_orm.discussion'].create({
+            'name': 'D',
+            'participants': [Command.link(self.env.user.id)],
+        })
+        message0 = self.env['test_orm.message'].create({'body': 'Hello'})
+        message1 = self.env['test_orm.message'].create({'body': 'Hi', 'discussion': discussion.id})
+        (message0 + message1).discussion_name = 'Foo'
+        self.assertEqual(discussion.name, 'Foo')
+        self.assertFalse(message0.discussion_name)
+        self.assertEqual(message1.discussion_name, 'Foo')
+
+        message0.invalidate_recordset(['discussion_name'])
+        self.assertFalse(message0.discussion_name)
+
+        # stored, on create and write
+        record = self.env['test_orm.related'].create({'message_priority': 4})
+        self.assertFalse(record.message)
+        self.assertEqual(record.message_priority, 0)
+
+        record.message_priority = 3
+        self.assertEqual(record.message_priority, 0)
+
+        record.flush_recordset(['message_priority'])
+        self.env.invalidate_all()
+        self.assertEqual(record.message_priority, 0)
+
     def test_25_one2many_inverse_related(self):
         left = self.env['test_orm.trigger.left'].create({})
         right = self.env['test_orm.trigger.right'].create({})
@@ -2092,6 +2157,56 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
         # this one must trigger a MissingError
         with self.assertRaises(MissingError):
             deleted.categories
+
+    @mute_logger('odoo.addons.base.models.ir_rule')
+    def test_33_prefetch_access_error_compute(self):
+        """ Test that a non-stored computed field is computed in batch on the
+        records of a one2many, even if the prefetch set of the one2many also
+        contains records that the user cannot read.
+        """
+        discussion = self.env['test_orm.discussion'].create({
+            'name': 'Discussion',
+            'participants': [Command.link(self.env.user.id)],
+        })
+        self.env['test_orm.message'].create([
+            {'discussion': discussion.id, 'body': f"Message {i}", 'important': i % 3 == 0}
+            for i in range(100)
+        ])
+        self.env['ir.access'].create({
+            'name': 'test_orm.message restriction',
+            'model_id': self.env['ir.model']._get('test_orm.message').id,
+            'operation': 'crud',
+            'domain': "[('important', '=', False)]",
+        })
+        self.env.invalidate_all()
+
+        messages = discussion.with_user(self.user_demo).messages
+        self.assertEqual(len(messages), 66)
+
+        # the computation of author_message_count below doesn't raise
+        # AccessError if message.author isn't already in cache
+        # (Explanation: The prefetching of all messages fails because some of
+        # them are not accessible. The prefetching is then retried on the first
+        # message, and as this one is already in cache, the ORM only checks
+        # access rights. The latter fills the access rights cache for all
+        # messages, which prefetches fields in sudo() to evaluate the domain.
+        # Once done, the cache of inaccessible records is polluted with the
+        # prefetched fields.)
+        messages.fetch()
+
+        with self.assertQueryCount(18):
+            messages.mapped('author_message_count')
+
+        # however, if the error is not due to the record and the prefetch is
+        # filled, the field should still be computed properly
+        def sometimes_count(self):
+            if messages[3] in self:
+                raise AccessError('ok')
+            self.author_message_count = 1
+        messages.invalidate_model(['author_message_count'])
+        with patch.object(self.registry['test_orm.message'], '_compute_author_message_count', sometimes_count):
+            message = messages[2].with_prefetch(messages._ids)
+            message.mapped('author_message_count')
 
     def test_40_real_vs_new(self):
         """ test field access on new records vs real records. """
@@ -2813,6 +2928,65 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
         content = base64.b64encode(binary_value.content).decode()
         assertBinaryValue({'size': binary_value.size, 'content': content})
 
+    def test_83_binary_attachment_id(self):
+        def get_attachment(record):
+            return self.env['ir.attachment'].search([
+                ('res_model', '=', record._name),
+                ('res_field', '=', 'binary'),
+                ('res_id', '=', record.id),
+            ])
+
+        record = self.env['test_orm.model_binary'].create({'binary': BinaryBytes(b'content', filename='file.txt')})
+        attachment = get_attachment(record)
+        self.assertEqual(attachment.name, 'file.txt')
+        self.assertEqual(attachment.raw.content, b'content')
+        # the value is cached from the created attachment
+        with self.assertQueries([]):
+            self.assertEqual(record.binary.attachment_id, attachment.id)
+
+        # writing updates the existing attachment
+        record.binary = BinaryBytes(b'other content')
+        with self.assertQueries([]):
+            self.assertEqual(record.binary.attachment_id, attachment.id)
+        self.assertEqual(attachment.raw.content, b'other content')
+
+        # removing the value removes the attachment, setting it again creates a new one
+        record.binary = False
+        self.assertFalse(attachment.exists())
+        record.binary = BinaryBytes(b'content')
+        new_attachment = get_attachment(record)
+        self.assertTrue(new_attachment)
+        with self.assertQueries([]):
+            self.assertEqual(record.binary.attachment_id, new_attachment.id)
+
+        # the value read from the database
+        record.invalidate_recordset(['binary'])
+        self.assertEqual(record.binary.attachment_id, new_attachment.id)
+
+    def test_84_binary_attachment_invalidation(self):
+        """ Modifying the attachment of a binary field directly updates the field. """
+        record = self.env['test_orm.model_binary'].create({'binary': BinaryBytes(b'content')})
+        attachment = self.env['ir.attachment'].browse(record.binary.attachment_id)
+
+        attachment.raw = b'new content'
+        self.assertEqual(record.binary.content, b'new content')
+
+        attachment.res_field = False
+        self.assertFalse(record.binary)
+
+        attachment = self.env['ir.attachment'].create({
+            'name': 'file.txt',
+            'raw': b'created',
+            'res_model': record._name,
+            'res_id': record.id,
+            'res_field': 'binary',
+        })
+        self.assertEqual(record.binary.attachment_id, attachment.id)
+        self.assertEqual(record.binary.content, b'created')
+
+        attachment.unlink()
+        self.assertFalse(record.binary)
+
     def test_85_binary_guess_zip(self):
         # Regular ZIP files can be uploaded by non-admin users
         self.env['test_orm.binary_svg'].with_user(self.user_demo).create({
@@ -2920,7 +3094,9 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
             for field_name, size in sizes.items():
                 self.assertEqual(binary_to_image(record[field_name]).size, size, f"Image {field_name} incorrectly sized")
 
-        record = self.env['test_orm.model_image'].create({
+        # the attachments would resize the images above 1920px
+        ModelImage = self.env['test_orm.model_image'].with_context(image_no_postprocess=True)
+        record = ModelImage.create({
             'name': 'image',
             'image': image_w,
             'image_128': image_w,
@@ -2928,6 +3104,10 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
 
         # test create (no resize)
         self.assertEqual(record.image.content, image_w.content)
+        # the attachments are cached for the stored, non-related fields
+        with self.assertQueries([]):
+            self.assertTrue(record.image.attachment_id)
+            self.assertTrue(record.image_128.attachment_id)
         # test create (resize)
         # 64: related stored on column
         # 128: store
@@ -2944,7 +3124,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
         self.assertEqual(record.image.content, image_h.content)
         assertResized(record, image_64=(32, 64), image_128=(64, 128), image_256=(128, 256), image_512=(256, 512))
 
-        record = self.env['test_orm.model_image'].create({
+        record = ModelImage.create({
             'name': 'image',
             'image': image_h,
             'image_128': image_h,
@@ -2964,11 +3144,13 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
         assertResized(record, image_64=(64, 32), image_128=(128, 64), image_256=(256, 128), image_512=(512, 256))
 
         # test create inverse store
-        record = self.env['test_orm.model_image'].create({
+        record = ModelImage.create({
             'name': 'image',
             'image_512': image_w,
         })
         assertResized(record, image_512=(512, 256), image=(4000, 2000), image_256=(256, 128), image_64=(64, 32))
+        # the related stored field is read from its attachment, which holds the resized image
+        self.assertTrue(record.image_512.attachment_id)
         # test write inverse store
         record.write({
             'image_512': image_h,
@@ -2976,7 +3158,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
         assertResized(record, image_512=(256, 512), image=(2000, 4000), image_256=(128, 256), image_64=(32, 64))
 
         # test create inverse no store
-        record = self.env['test_orm.model_image'].with_context(image_no_postprocess=True).create({
+        record = ModelImage.create({
             'name': 'image',
             'image_256': image_w,
         })
@@ -2988,7 +3170,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
         assertResized(record, image_512=(256, 512), image=(2000, 4000), image_256=(128, 256), image_64=(32, 64))
 
         # test create inverse stored column
-        record = self.env['test_orm.model_image'].with_context(image_no_postprocess=True).create({
+        record = ModelImage.create({
             'name': 'image',
             'image_64': image_w,
         })
@@ -3063,7 +3245,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
 
         # prep the following query count by caching access check related data
         record_user.invalidate_recordset(['tags'])
-        record_user.read(['tags'])
+        record_user.fetch(['tags'])
 
         # only one query as user: reading pivot table
         with self.assertQueryCount(1):
@@ -3081,7 +3263,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
 
         # prep the following query count by caching access check related data
         record_user.invalidate_recordset(['tags'])
-        record_user.read(['tags'])
+        record_user.fetch(['tags'])
 
         # still only 1 query: reading pivot table
         # access rules are checked in python in this case
@@ -3100,7 +3282,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
 
         # ensure ir.access is applied even when reading m2m
         with self.assertRaises(AccessError):
-            record_user.read(['tags'])
+            record_user.fetch(['tags'])
 
     def test_98_prefetch_translate(self):
         Model = self.registry['test_orm.prefetch']
@@ -3341,6 +3523,7 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
         )
 
 
+@tagged('at_install', '-post_install')
 class TestX2many(TransactionExpressionCase):
     def test_definition_many2many(self):
         """ Test the definition of inherited many2many fields. """
@@ -3846,7 +4029,7 @@ class SudoCommands(TransactionCaseWithUserDemo):
             # Case: a normal updating his user to add himself a group
             with self.assertRaisesRegex(AccessError, "not allowed to modify 'test_orm.group'"):
                 my_user.write({
-                    'group_ids': [Command.update(my_user.group_ids[0].id, {})],
+                    'group_ids': [Command.update(my_user.group_ids[0].id, {'name': 'Whatever'})],
                 })
             # 2.2 Command.DELETE
             # Case: a public user deleting the public user to mess with the database
@@ -3856,7 +4039,7 @@ class SudoCommands(TransactionCaseWithUserDemo):
                 })
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestHtmlField(TransactionCase):
 
     def setUp(self):
@@ -4019,7 +4202,7 @@ class TestHtmlField(TransactionCase):
         self.assertEqual(patch.call_count, 2)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestMagicFields(TransactionCase):
 
     def test_write_date(self):
@@ -4061,7 +4244,7 @@ class TestMagicFields(TransactionCase):
         self.assertTrue(field.store)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestParentStore(TransactionCaseWithUserDemo):
 
     @classmethod
@@ -4214,6 +4397,18 @@ class TestParentStore(TransactionCaseWithUserDemo):
         self.assertParentOf(self.cats(5), self.cats(0, 5))
         self.assertParentOf(self.cats(9), self.cats(0, 6, 9))
 
+    def test_parent_path_collation(self):
+        """ parent_path has the "C" collation, which the range matching the
+        descendants of the moved nodes relies on, whatever the collation of
+        the database. """
+        Cat = self.env['test_orm.category']
+        self.assertEqual(sql.column_collation(self.env.cr, Cat._table, 'parent_path'), 'C')
+
+        self.cats(6).write({'parent': self.cats(1).id})
+        self.assertChildOf(self.cats(1), self.cats(1, 6, 7, 8, 9))
+        self.assertChildOf(self.cats(3), self.cats(3, 4, 5))
+        self.assertParentOf(self.cats(9), self.cats(0, 1, 6, 9))
+
     def test_move_1_cycle(self):
         """ Move a node to create a cycle. """
         with self.assertRaises(UserError):
@@ -4284,7 +4479,7 @@ class TestParentStore(TransactionCaseWithUserDemo):
         )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestRequiredMany2one(TransactionCase):
 
     def test_explicit_ondelete(self):
@@ -4303,11 +4498,12 @@ class TestRequiredMany2one(TransactionCase):
         self.env.transaction.will_change_registry()
         self.patch(field, 'ondelete', 'set null')
 
-        with self.assertRaises(ValueError):
-            field.setup_nonrelated(Model)
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaises(RegistrySetupError):
+            field._setup(Model)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestRequiredMany2oneTransient(TransactionCase):
 
     def test_explicit_ondelete(self):
@@ -4326,8 +4522,9 @@ class TestRequiredMany2oneTransient(TransactionCase):
         self.env.transaction.will_change_registry()
         self.patch(field, 'ondelete', 'set null')
 
-        with self.assertRaises(ValueError):
-            field.setup_nonrelated(Model)
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaises(RegistrySetupError):
+            field._setup(Model)
 
 
 @tagged('post_install', '-at_install')
@@ -4362,7 +4559,8 @@ class TestOne2manyInvalidInverse(TransactionCase):
         self.assertEqual(o2m.inverse_name, 'invalid key example')
 
         self.registry.__dict__.pop('field_inverses', None)
-        self.assertFalse(self.registry.field_inverses[o2m])
+        with self.assertWarnsRegex(UserWarning, 'ignoring manual field with invalid inverse name'):
+            self.assertFalse(self.registry.field_inverses[o2m])
 
 
 @tagged('m2oref')
@@ -4401,7 +4599,7 @@ class TestMany2oneReference(TransactionExpressionCase):
 
 
 @tagged('selection_abstract')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSelectionDeleteUpdate(TransactionCase):
 
     MODEL_ABSTRACT = 'test_orm.state_mixin'
@@ -4420,7 +4618,7 @@ class TestSelectionDeleteUpdate(TransactionCase):
 
 
 @tagged('selection_update_base')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSelectionUpdates(TransactionCase):
     MODEL_BASE = 'test_orm.model_selection_base'
     MODEL_RELATED = 'test_orm.model_selection_related'
@@ -4521,7 +4719,7 @@ class TestSelectionManualRelatedUpdate(TransactionCase):
 
 
 @tagged('selection_ondelete_base')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSelectionOndelete(TransactionCase):
 
     MODEL_BASE = 'test_orm.model_selection_base'
@@ -4679,7 +4877,7 @@ class TestSelectionOndelete(TransactionCase):
 
     def test_ondelete_company_dependent_null_implicit_with_multicompany(self):
         Model = self.env[self.MODEL_COMPANY_DEPENDENT]
-        company_2 = self.env['res.company'].create({'name': 'Test Company'})
+        company_2 = self.env.ref('base.test_company')
 
         # create records with the extended selection option
         records = r1, r2, r3 = Model.create([
@@ -4712,7 +4910,7 @@ class TestSelectionOndelete(TransactionCase):
 
 
 @tagged('selection_ondelete_advanced')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSelectionOndeleteAdvanced(TransactionCase):
 
     MODEL_BASE = 'test_orm.model_selection_base'
@@ -4739,7 +4937,8 @@ class TestSelectionOndeleteAdvanced(TransactionCase):
 
         add_to_registry(self.registry, Foo)
 
-        with self.assertRaises(ValueError):
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaises(RegistrySetupError):
             self.registry._setup_models__(self.env.cr, [])  # incremental setup
 
     def test_ondelete_default_no_default(self):
@@ -4756,7 +4955,8 @@ class TestSelectionOndeleteAdvanced(TransactionCase):
 
         add_to_registry(self.registry, Foo)
 
-        with self.assertRaises(AssertionError):
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaises(RegistrySetupError):
             self.registry._setup_models__(self.env.cr, [])  # incremental setup
 
     def test_ondelete_value_no_valid(self):
@@ -4773,7 +4973,8 @@ class TestSelectionOndeleteAdvanced(TransactionCase):
 
         add_to_registry(self.registry, Foo)
 
-        with self.assertRaises(AssertionError):
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaises(RegistrySetupError):
             self.registry._setup_models__(self.env.cr, [])  # incremental setup
 
     def test_ondelete_required_null_explicit(self):
@@ -4790,7 +4991,8 @@ class TestSelectionOndeleteAdvanced(TransactionCase):
 
         add_to_registry(self.registry, Foo)
 
-        with self.assertRaises(ValueError):
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaises(RegistrySetupError):
             self.registry._setup_models__(self.env.cr, [])  # incremental setup
 
     def test_ondelete_required_null_implicit(self):
@@ -4807,11 +5009,12 @@ class TestSelectionOndeleteAdvanced(TransactionCase):
 
         add_to_registry(self.registry, Foo)
 
-        with self.assertRaises(ValueError):
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaises(RegistrySetupError):
             self.registry._setup_models__(self.env.cr, [])  # incremental setup
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestFieldParametersValidation(TransactionCase):
     def test_invalid_parameter(self):
         from odoo.orm.model_classes import add_to_registry  # noqa: PLC0415
@@ -4825,13 +5028,8 @@ class TestFieldParametersValidation(TransactionCase):
         add_to_registry(self.registry, Foo)
         self.addCleanup(self.registry.__delitem__, Foo._name)
 
-        with self.assertLogs('odoo.fields', level='WARNING') as cm:
+        with self.assertWarnsRegex(UserWarning, "unknown parameter 'invalid_parameter'"):
             self.registry._setup_models__(self.env.cr, [])  # incremental setup
-
-        self.assertTrue(cm.output[0].startswith(
-            "WARNING:odoo.fields:Field test_orm.field_parameter_validation.name: "
-            "unknown parameter 'invalid_parameter'",
-        ))
 
 
 def select(model, *fnames):
@@ -4869,7 +5067,7 @@ def update(model, *fnames):
     )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestComputeQueries(TransactionCase):
     """ Test the queries made by create() with computed fields. """
 
@@ -5069,7 +5267,7 @@ class TestComputeQueries(TransactionCase):
             self.assertEqual(patch_compute.call_count, 1)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestComputeSudo(TransactionCaseWithUserDemo):
     def test_compute_sudo_depends_context_uid(self):
         record = self.env['test_orm.compute.sudo'].create({})
@@ -5077,7 +5275,7 @@ class TestComputeSudo(TransactionCaseWithUserDemo):
 
 
 @tagged('unlink_constraints')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestUnlinkConstraints(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -5113,7 +5311,7 @@ class TestUnlinkConstraints(TransactionCase):
 
 
 @tagged('wrong_related_path')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestWrongRelatedError(TransactionCase):
     def test_wrong_related_path(self):
         from odoo.orm.model_classes import add_to_registry  # noqa: PLC0415
@@ -5131,11 +5329,12 @@ class TestWrongRelatedError(TransactionCase):
             "Field non_existing_field referenced in related field definition "
             "test_orm.wrong_related_path.foo_non_existing does not exist."
         )
-        with self.assertRaisesRegex(KeyError, errMsg):
+        from odoo.orm.utils import RegistrySetupError  # noqa: PLC0415
+        with self.assertRaisesRegex(RegistrySetupError, errMsg):
             self.registry._setup_models__(self.env.cr, [])  # incremental setup
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestPrecomputeModel(TransactionCase):
 
     def test_precompute_consistency(self):
@@ -5194,7 +5393,7 @@ class TestPrecomputeModel(TransactionCase):
             self.registry.get_trigger_tree(Model._fields.values())
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestPrecompute(TransactionCase):
 
     def test_precompute(self):
@@ -5384,6 +5583,17 @@ class TestPrecompute(TransactionCase):
         with self.assertQueryCount(2):
             model.create([{'partner_id': pid} for pid in partners.ids])
 
+    def test_precompute_new_inaccessible_relational_value(self):
+        """ Precomputing fields builds a new record from the create values,
+        including the magic fields, so new() must not check the access to
+        relational values the user cannot read. """
+        user = new_test_user(self.env, login='precompute_user', groups='base.group_user')
+        partner = self.env['res.partner'].create({'name': 'Foo'})
+        model = self.env['test_orm.precompute'].with_user(user)
+        with patch.object(model._fields['partner_id'], 'groups', 'base.group_system'):
+            record = model.new({'name': 'Foo', 'partner_id': partner.id})
+            self.assertEqual(record.sudo().partner_id, partner)
+
     def test_precompute_monetary(self):
         """Make sure the rounding of monetaries correctly prefetches currency fields"""
         model = self.env['test_orm.precompute.monetary']
@@ -5404,7 +5614,7 @@ class TestPrecompute(TransactionCase):
             model.create({})
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestModifiedPerformance(TransactionCase):
 
     @classmethod
@@ -5509,6 +5719,7 @@ class TestAttributes(TransactionCase):
             instance.unknown = 42
 
 
+@tagged('at_install', '-post_install')
 class TestCompanyDependent(TransactionCase):
     def test_orm_ondelete_restrict(self):
         # model_A

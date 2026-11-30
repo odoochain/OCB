@@ -1,6 +1,6 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
-from odoo import Command
+from odoo import Command, fields
 
 from datetime import datetime, timedelta
 from freezegun import freeze_time
@@ -8,9 +8,20 @@ from unittest.mock import patch
 
 from odoo.tests.common import HttpCase, new_test_user
 from odoo.exceptions import UserError, ValidationError
+from odoo.addons.bus.tests.common import BusCase, BusResult
+from odoo.addons.mail.tests.common import mail_new_test_user
+from odoo.addons.mail.tools.discuss import Store
 
 
-class TestDiscussSubChannels(HttpCase):
+class TestDiscussSubChannels(BusCase, HttpCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.user_employee = mail_new_test_user(cls.env, "user_employee", groups="base.group_user")
+        cls.general = cls.env["discuss.channel"].create({"name": "General"})
+        cls.general._add_members(users=cls.user_employee)
+        cls.general_message = cls.general.message_post(body="Hello there!")
+
     def test_01_gc_unpin_outdated_sub_channels(self):
         bob = new_test_user(self.env, "bob_user", groups="base.group_user")
         parent = self.env["discuss.channel"].create({"name": "General"})
@@ -252,3 +263,79 @@ class TestDiscussSubChannels(HttpCase):
         )
         self.assertIn(alice_user.partner_id, sub_channel.channel_member_ids.partner_id)
         self.assertIn(carol_user.partner_id, sub_channel.channel_member_ids.partner_id)
+
+    def test_14_sub_channel_of_message_sent_to_non_member(self):
+        group = self.env["discuss.channel"]._create_group(users_to=self.user_employee)
+        group_message = group.message_post(body="Hello group!")
+        self.authenticate(self.user_employee.login, self.user_employee.password)
+        for channel, message in ((self.general, self.general_message), (group, group_message)):
+            with self.subTest(channel_type=channel.channel_type):
+                other_message = channel.message_post(body="Hello again!")
+                sub_channel = channel._create_sub_channel(from_message_id=message.id)
+                sub_channel_message = sub_channel.message_post(body="Hello thread!")
+                self.assertNotIn(
+                    self.user_employee.partner_id,
+                    sub_channel.channel_member_ids.partner_id,
+                )
+                data = self.make_jsonrpc_request(
+                    "/mail/store",
+                    {"fetch_params": [["/discuss/channel/messages", {"channel_id": channel.id}]]},
+                )
+                vals_by_message_id = {vals["id"]: vals for vals in data["mail.message"]}
+                self.assertEqual(vals_by_message_id[message.id]["linkedSubChannel"], sub_channel.id)
+                self.assertFalse(vals_by_message_id[other_message.id]["linkedSubChannel"])
+                channel_vals = next(
+                    vals for vals in data["discuss.channel"] if vals["id"] == sub_channel.id
+                )
+                self.assertEqual(channel_vals["name"], sub_channel.name)
+                self.assertIn(sub_channel_message.id, vals_by_message_id)
+
+    def test_15_sub_channel_sent_to_parent_channel_on_create(self):
+        def notifications():
+            return [
+                BusResult(
+                    self.env.user,
+                    "mail.record/insert",
+                    Store()
+                    .add(self.general, lambda res: res.attr("member_count", version=False))
+                    .add(self.general.self_member_id, "_store_member_fields"),
+                ),
+                BusResult(
+                    self.env.user,
+                    "mail.record/insert",
+                    Store().add(sub_channel, "_store_channel_fields"),
+                ),
+                BusResult(
+                    self.env.user,
+                    "mail.record/insert",
+                    Store()
+                    .add(sub_channel, lambda res: res.attr("member_count", version=False))
+                    .add(sub_channel.self_member_id, "_store_member_fields"),
+                ),
+                BusResult(
+                    self.general,
+                    "mail.record/insert",
+                    {
+                        "mail.message": [
+                            {
+                                "id": self.general_message.id,
+                                "linkedSubChannel": sub_channel.id,
+                            },
+                        ],
+                        "discuss.channel": [
+                            {
+                                "id": sub_channel.id,
+                                "last_interest_dt": fields.Datetime.to_string(
+                                    sub_channel.last_interest_dt,
+                                ),
+                                "name": sub_channel.name,
+                                "parent_channel_id": self.general.id,
+                            },
+                        ],
+                    },
+                ),
+                BusResult(self.general, "discuss.channel/new_message"),
+            ]
+
+        with self.assertBus(notifications):
+            sub_channel = self.general._create_sub_channel(from_message_id=self.general_message.id)

@@ -1,10 +1,18 @@
 import { attClassObjectToString } from "@mail/utils/common/format";
-import { propSignal } from "@mail/utils/common/hooks";
-import { Component, computed, onWillUnmount, shallowEqual, t, useProps, xml } from "@odoo/owl";
+import { propStatic, usePropsPlus } from "@mail/utils/common/hooks";
+import { Component, onWillUnmount, t, usePlugin, useProps, xml } from "@odoo/owl";
 import { Dropdown } from "@web/core/dropdown/dropdown";
 import { DropdownItem } from "@web/core/dropdown/dropdown_item";
-import { Action as ActionModel, ACTION_TAGS } from "@mail/core/common/action";
+import {
+    Action as ActionModel,
+    ACTION_TAGS,
+    PANEL,
+    PANEL_CONTAINER_TYPE,
+} from "@mail/core/common/action";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
+import { UIPlugin } from "@web/core/ui/ui_plugin";
 import { useService } from "@web/core/utils/hooks";
+import { computedShallowEqual } from "@mail/utils/common/signal";
 
 /**
  * Params of an action, like in its definition, along with where it is rendered. `parentAction` is
@@ -27,6 +35,18 @@ import { useService } from "@web/core/utils/hooks";
  * @typedef {typeof BaseAction | GetActionComponent} ActionComponent
  */
 
+/**
+ * Where the panels of the actions of an ActionList are shown: either one container for all the
+ * actions of the list, or a function picking it per action. Returning nothing falls back to the
+ * default: a dropdown for a more-action or a menu (@see PanelDefinition), otherwise the panel of
+ * the owner. Only the function is passed on to the dropdown of a more-action, like for @see
+ * ActionComponent.
+ *
+ * @typedef {import("@mail/core/common/action").PanelContainer} PanelContainer
+ * @typedef {(params: ActionComponentParams) => PanelContainer | undefined} GetPanelContainer
+ * @typedef {PanelContainer | GetPanelContainer} ActionPanelContainer
+ */
+
 /** @param {ActionComponent} [actionComponent] */
 function isComponent(actionComponent) {
     return actionComponent?.prototype instanceof Component;
@@ -43,6 +63,13 @@ const actionListPropsSchema = {
     fw: t.boolean().optional(true),
     hasBtnBg: t.boolean().optional(),
 };
+
+/** @see PanelContainer */
+const panelContainerSchema = t.object({ type: t.selection(Object.values(PANEL_CONTAINER_TYPE)) });
+/** @see ActionPanelContainer */
+const actionPanelContainerSchema = t
+    .or([panelContainerSchema, t.function([t.object()], panelContainerSchema.optional())])
+    .optional();
 
 /**
  * Renders one action of an ActionList; extend it to change how actions look in a given place.
@@ -68,20 +95,27 @@ export class BaseAction extends Component {
 
     setup() {
         super.setup();
+        this.ancestors = useAncestors();
         this.props = useProps({
             action: t.instanceOf(ActionModel),
             isFirstInGroup: t.boolean().optional(),
             isLastInGroup: t.boolean().optional(),
+            /** @see ActionPanelContainer of the list, to pass on to the dropdown of a more-action */
+            listPanelContainer: actionPanelContainerSchema,
+            /** @see PanelContainer, picked by the list for this action */
+            panelContainer: panelContainerSchema.optional(),
             style: t.string().optional(),
             ...actionListPropsSchema,
         });
         this.store = useService("mail.store");
-        this.ui = useService("ui");
-        if (this.props.action.definition?.isMoreAction) {
-            onWillUnmount(() => {
-                this.props.action.dropdownState.close();
-            });
-        }
+        this.ui = usePlugin(UIPlugin);
+        // A dropdown goes with its button; a popover or a dialog outlives it, e.g. when the button
+        // is in a menu that closes as the panel opens.
+        onWillUnmount(() => {
+            if (this.action.overlayState.isOpen && this.hasPanelDropdown) {
+                this.action.closePanel();
+            }
+        });
     }
 
     get action() {
@@ -93,15 +127,46 @@ export class BaseAction extends Component {
         return isComponent(this.props.actionComponent) ? undefined : this.props.actionComponent;
     }
 
+    /** @see ActionPanelContainer, a container of this list's own actions is not passed on. */
+    get dropdownPanelContainer() {
+        const container = this.props.listPanelContainer;
+        return typeof container === "function" ? container : undefined;
+    }
+
+    /** @returns {PanelContainer} */
+    get panelContainer() {
+        return this.props.panelContainer ?? PANEL;
+    }
+
+    /** @see Action.getPanel */
+    get panel() {
+        return this.action.getPanel();
+    }
+
+    /** Whether the button opens the panel, or the list of a more-action, in a dropdown. */
+    get hasPanelDropdown() {
+        return (
+            this.panelContainer.type === PANEL_CONTAINER_TYPE.DROPDOWN &&
+            (this.action.hasPanel || Boolean(this.action.definition?.isMoreAction))
+        );
+    }
+
+    get panelMenuClass() {
+        return attClassObjectToString({
+            [this.panelContainer.menuClass ?? ""]: true,
+            [this.store.discussDropdownMenuClass(this.ancestors)]: true,
+        });
+    }
+
     get attrs() {
         return {
             "aria-label": this.action.name,
             disabled: this.action.disabledCondition,
             name: this.action.id,
+            "data-available-offline": this.action.availableOffline,
             "data-sequence": this.action.sequence,
             "data-sequence-group": this.action.sequenceGroup,
             "data-sequence-quick": this.action.sequenceQuick,
-            ...this.action.btnAttrs,
         };
     }
 
@@ -143,31 +208,15 @@ export class BaseAction extends Component {
     }
 
     get themeClass() {
-        return { "o-discussCallTheme": this.env.inDiscussCallTheme };
+        return { "o-discussCallTheme": this.ancestors.inDiscussCallTheme };
     }
 
     get dynamicClass() {
-        return {
-            [this.action.btnClass ?? ""]: true,
-            [this.action.tagClassNames]: true,
-        };
+        return { [this.action.tagClassNames]: true };
     }
 
     get hasBtnBg() {
         return this.props.hasBtnBg || this.props.action.hasBtnBg;
-    }
-
-    /** Whether the component of the action definition replaces the button of the action. */
-    get hasDefinitionComponent() {
-        return Boolean(this.action.component && this.action.componentCondition);
-    }
-
-    /**
-     * The list then adds no rounding of its own: its segmented-control shape only rounds the outer
-     * corners, which would leave the rest lopsided.
-     */
-    get hasOwnRounding() {
-        return /(^|\s)rounded(-|\s|$)/.test(this.action.btnClass ?? "");
     }
 
     get iconClass() {
@@ -187,7 +236,10 @@ export class BaseAction extends Component {
     }
 
     onSelected(action, ev) {
-        action.onSelected?.(ev);
+        if (this.hasPanelDropdown) {
+            return; // the dropdown opens and closes the panel
+        }
+        action.onSelected?.(ev, { container: this.panelContainer });
     }
 }
 
@@ -221,8 +273,8 @@ export class InlineAction extends BaseAction {
 
     get roundnessClass() {
         return {
-            "rounded-start-3": !this.hasOwnRounding && this.props.isFirstInGroup,
-            "rounded-end-3": !this.hasOwnRounding && this.props.isLastInGroup,
+            "rounded-start-3": this.props.isFirstInGroup,
+            "rounded-end-3": this.props.isLastInGroup,
         };
     }
 
@@ -258,7 +310,7 @@ export class CircleInlineAction extends InlineAction {
         if (!this.isCircle) {
             return super.roundnessClass;
         }
-        return { "rounded-circle": !this.hasOwnRounding };
+        return { "rounded-circle": true };
     }
 }
 
@@ -274,15 +326,15 @@ export class DropdownAction extends BaseAction {
     get alignmentClass() {
         return {
             "d-flex align-items-center dropdown-item_active_noarrow": true,
-            "gap-2": this.ui.isSmall,
-            "text-start gap-1": !this.ui.isSmall,
+            "gap-2": this.ui.isSmall(),
+            "text-start gap-1": !this.ui.isSmall(),
         };
     }
 
     get paddingClass() {
         return {
-            "px-3 py-2": this.ui.isSmall,
-            "px-2 py-1": !this.ui.isSmall,
+            "px-3 py-2": this.ui.isSmall(),
+            "px-2 py-1": !this.ui.isSmall(),
         };
     }
 
@@ -306,17 +358,40 @@ export class ActionList extends Component {
         if (isComponent(this.props.actionComponent)) {
             return this.props.actionComponent;
         }
-        /** @type {ActionComponentParams} */
-        const params = {
+        return (
+            this.props.actionComponent?.(this.getActionParams(action)) ??
+            (this.props.dropdown ? DropdownAction : InlineAction)
+        );
+    }
+
+    /**
+     * @param {ActionModel} action
+     * @returns {ActionComponentParams}
+     */
+    getActionParams(action) {
+        return {
             ...action.params,
             dropdown: Boolean(this.props.dropdown),
             inline: Boolean(this.props.inline),
             parentAction: this.props.parentAction,
         };
-        return (
-            this.props.actionComponent?.(params) ??
-            (this.props.dropdown ? DropdownAction : InlineAction)
-        );
+    }
+
+    /**
+     * @param {ActionModel} action
+     * @returns {PanelContainer}
+     */
+    getPanelContainer(action) {
+        const container =
+            typeof this.props.panelContainer === "function"
+                ? this.props.panelContainer(this.getActionParams(action))
+                : this.props.panelContainer;
+        if (container) {
+            return container;
+        }
+        return action.definition?.isMoreAction || action.definition?.panel?.component.menu
+            ? { type: PANEL_CONTAINER_TYPE.DROPDOWN }
+            : PANEL;
     }
 
     getActionProps(action, group, { index, isFirstInGroup, isLastInGroup } = {}) {
@@ -325,6 +400,8 @@ export class ActionList extends Component {
             group,
             isFirstInGroup,
             isLastInGroup,
+            listPanelContainer: this.props.panelContainer,
+            panelContainer: this.getPanelContainer(action),
             ...Object.fromEntries(
                 actionListProps.map((propName) => {
                     const actualPropName = propName.endsWith("?")
@@ -339,34 +416,34 @@ export class ActionList extends Component {
 
     setup() {
         super.setup();
-        this.actions = propSignal(
-            "actions",
-            t.array(t.or([t.instanceOf(ActionModel), t.array(t.instanceOf(ActionModel))]))
-        );
-        this.props = useProps({
+        this.props = usePropsPlus({
+            actions: propStatic(
+                t.signal(
+                    t.array(t.or([t.instanceOf(ActionModel), t.array(t.instanceOf(ActionModel))]))
+                )
+            ),
             dropdown: t.boolean().optional(),
             groupClass: t.string().optional(),
             inline: t.boolean().optional(),
+            /** @see ActionPanelContainer */
+            panelContainer: actionPanelContainerSchema,
             /** More-action whose dropdown shows this list. */
             parentAction: t.instanceOf(ActionModel).optional(),
+            switcher: t.boolean().optional(),
             ...actionListPropsSchema,
         });
         this.store = useService("mail.store");
-        this.ui = useService("ui");
         this.actionListProps = actionListProps;
     }
 
-    groups = computed(
-        () => {
-            const actions = this.actions();
-            let groups;
-            if (actions.find((i) => Array.isArray(i))) {
-                groups = actions;
-            } else {
-                groups = [actions];
-            }
-            return groups.filter((group) => group.length); // don't show empty groups
-        },
-        { equals: shallowEqual }
-    );
+    groups = computedShallowEqual(() => {
+        const actions = this.props.actions();
+        let groups;
+        if (actions.find((i) => Array.isArray(i))) {
+            groups = actions;
+        } else {
+            groups = [actions];
+        }
+        return groups.filter((group) => group.length); // don't show empty groups
+    });
 }

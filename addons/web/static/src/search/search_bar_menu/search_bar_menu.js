@@ -180,6 +180,9 @@ export class SearchBarMenu extends Component {
      */
     validateField(fieldName, field) {
         const { groupable, type } = field;
+        if (this.env.searchModel.hideDateSearchItems && ["date", "datetime"].includes(type)) {
+            return false;
+        }
         return groupable && fieldName !== "id" && GROUPABLE_TYPES.includes(type);
     }
 
@@ -226,7 +229,7 @@ export class SearchBarMenu extends Component {
     get otherItems() {
         const registryMenus = [];
         for (const item of favoriteMenuRegistry.getAll()) {
-            if ("isDisplayed" in item ? this.scope.run(() => item.isDisplayed(this.env)) : true) {
+            if ("isDisplayed" in item ? this.scope.run(() => item.isDisplayed()) : true) {
                 registryMenus.push({
                     Component: item.Component,
                     groupNumber: item.groupNumber,

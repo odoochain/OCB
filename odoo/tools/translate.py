@@ -275,21 +275,11 @@ def translate_xml_node(node, callback, parse, serialize):
                     # so that 'result_elem' can be checked by translatable and hastext
                     result_elem.tag = 'span'
                     if translatable(result_elem) and hastext(result_elem):
-                        if node.tag.lower() == 'option' and len(result_elem) and result_elem[0].get('data-oe-translation-source-sha'):
-                            # In 'edit_translations' context, a <span> wrapper
-                            # is put in 'result_elem' to let the user translate
-                            # fields in the frontend.
-                            # But <span> can't be inside an <option> element,
-                            # so we put it in an attribute instead.
-                            # In this context, we can skip replacing the node
-                            # content.
-                            node.set('data-oe-translation-span-wrapper', etree.tostring(result_elem[0]))
+                        div = result_elem
+                        if pos:
+                            node[pos - 1].tail = div.text
                         else:
-                            div = result_elem
-                            if pos:
-                                node[pos - 1].tail = div.text
-                            else:
-                                node.text = div.text
+                            node.text = div.text
 
                 # move the content of the <div> element back inside node
                 while len(div) > 0:
@@ -1074,7 +1064,10 @@ def _get_uid(frame) -> int | None:
     if 'uid' in frame.f_locals:
         return frame.f_locals['uid']
     if 'user' in frame.f_locals:
-        return int(frame.f_locals['user'])      # user may be a record
+        from odoo.models import BaseModel  # noqa: PLC0415
+        user = frame.f_locals['user']           # user may be a record
+        if isinstance(user, int) or (isinstance(user, BaseModel) and user._name == 'res.users'):
+            return int(user)
     if (local_self := frame.f_locals.get('self')) is not None:
         if hasattr(local_self, 'env') and (uid := local_self.env.uid):
             return uid
@@ -1648,7 +1641,13 @@ def _extract_translatable_qweb_terms(element, callback):
             callback(el.text, el.sourceline)
             # heuristic: tags with names starting with an uppercase letter are
             # component nodes
-            is_component = el.tag[0].isupper() or "t-component" in el.attrib or "t-set-slot" in el.attrib
+            is_component = (
+                el.tag[0].isupper()
+                or "t-call" in el.attrib
+                or "t-call-slot" in el.attrib
+                or "t-component" in el.attrib
+                or "t-set-slot" in el.attrib
+            )
             for attr in el.attrib:
                 if (not is_component and attr in OWL_TRANSLATED_ATTRS) or (is_component and attr.endswith(".translate")):
                     callback(el.attrib[attr], el.sourceline)
@@ -1957,8 +1956,8 @@ class TranslationModuleReader(TranslationReader):
         import odoo.addons  # noqa: PLC0415
         self._path_list = [(path, True) for path in odoo.addons.__path__]
         self._installed_modules = [
-            m['name']
-            for m in self.env['ir.module.module'].search_read([('state', '=', 'installed')], fields=['name'])
+            m.name
+            for m in self.env['ir.module.module'].search_fetch([('state', '=', 'installed')], field_names=['name'])
         ]
 
         self._export_translatable_records()

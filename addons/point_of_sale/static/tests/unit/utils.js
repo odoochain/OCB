@@ -14,6 +14,8 @@ import { mountPosApp } from "@point_of_sale/../tests/unit/ui_utils";
 import { expect } from "@odoo/hoot";
 import { MainComponentsContainer } from "@web/core/main_components_container";
 import { ResCurrency } from "./data/res_currency.data";
+import { unmockedOrm } from "@web/../tests/_framework/module_set.hoot";
+import { PaymentInterface } from "@point_of_sale/app/utils/payment/payment_interface";
 
 const { DateTime } = luxon;
 
@@ -208,7 +210,7 @@ export function createCombo(store, config) {
         name,
         combo_item_ids: comboItems,
         base_price: basePrice,
-        qty_free: qtyFree,
+        included_qty: qtyFree,
         qty_max: qtyMax,
         is_upsell: isUpsell,
         sequence,
@@ -566,6 +568,22 @@ export function createFiscalPosition(store, config = {}) {
     return store.models["account.fiscal.position"].create(opts);
 }
 
+export async function loadQwebTemplates(xmlIds) {
+    const views = await unmockedOrm(
+        "ir.ui.view",
+        "search_read",
+        [[["key", "in", xmlIds]], ["key"]],
+        {}
+    );
+    const idByKey = Object.fromEntries(views.map(({ id, key }) => [key, id]));
+    return Promise.all(
+        xmlIds.map(async (key) => ({
+            key,
+            _template: await unmockedOrm("ir.ui.view", "get_combined_arch", [[idByKey[key]]], {}),
+        }))
+    );
+}
+
 export function enableCashRounding(store, method = "UP", onlyCash = true) {
     const rounding = store.models["account.cash.rounding"].create({
         name: `Rounding ${method.toLowerCase()}`,
@@ -576,4 +594,28 @@ export function enableCashRounding(store, method = "UP", onlyCash = true) {
     store.config.cash_rounding = true;
     store.config.only_round_cash_method = onlyCash;
     return rounding;
+}
+
+/**
+ * Adds payment terminals sharing the same provider to the config, so that a
+ * default payment method can be selected for them.
+ */
+export function addTestTerminals(store, count = 2) {
+    const terminals = [];
+    for (let i = 1; i <= count; i++) {
+        const terminal = store.models["pos.payment.method"].create({
+            id: 1100 + i,
+            name: `Test Terminal ${i}`,
+            payment_provider: "test_terminal",
+            payment_method_type: "terminal",
+            type: "bank",
+            sequence: 10 + i,
+        });
+        terminal._payment_provider_name = "Test Provider";
+        terminal.payment_interface = new PaymentInterface(store, terminal);
+        terminals.push(terminal);
+    }
+    store.config.payment_method_ids = [...store.config.payment_method_ids, ...terminals];
+    store.paymentMethods.initDefaults();
+    return terminals;
 }

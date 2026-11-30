@@ -120,7 +120,7 @@ def attachment_create(IrAttachment, name='', data=False, url=False, res_id=False
     # Despite the user having no right to create an attachment, he can still
     # create an image attachment through some flows
     if (
-        not IrAttachment.env.is_admin()
+        not (IrAttachment.env.su or IrAttachment.env.user._is_admin())
         and IrAttachment._can_bypass_rights_on_media_dialog(**attachment_data)
     ):
         attachment = IrAttachment.sudo().create(attachment_data)
@@ -276,14 +276,16 @@ class HTML_Editor(Controller):
             href_base (str): the url of the page containing the image.
         """
         self._clean_context()
+        env = request.env
 
         def _get_attachment_by_url(src):
             """Find attachment by url. There can be multiple matches because of
             default snippet images referencing the same image in /static/, so we
             limit to 1.
             """
-            return request.env['ir.attachment'].search(
+            attach = env['ir.attachment'].sudo().search(
                 Domain.AND([
+                    Domain('type', '=', 'binary'),
                     Domain.OR([
                         Domain('url', '=like', src),
                         Domain('url', '=like', '%s?%%' % src),
@@ -297,7 +299,8 @@ class HTML_Editor(Controller):
                             for image_mimetype in SUPPORTED_IMAGE_MIMETYPES
                         ],
                     ]),
-                ]), limit=1)
+                ]), order='public desc, id', limit=1000)
+            return attach.with_env(env)._filtered_access('read')[:1].with_prefetch()
 
         def _extract_attachment_info(attachment):
             original = (attachment.original_id or attachment)
@@ -447,16 +450,15 @@ class HTML_Editor(Controller):
                 # empty record set.
                 request.env[fields['res_model']].browse(fields['res_id']).check_access('write')
 
-                mimetype_exempt = any(
-                    request.env.user.has_group(group) for group in attachment._get_mimetype_exempt_groups()
-                )
-                if not mimetype_exempt:
-                    request.env['ir.ui.view'].sudo(False).check_access('write')
-
                 # Sudo because restricted editor will not be able to copy the record
                 attachment = attachment.sudo().copy(fields).sudo(False)
                 # Override mimetype with SUPERUSER if it was forced to plain text
                 if attachment.mimetype == 'text/plain' != fields['mimetype']:
+                    mimetype_exempt = any(
+                        request.env.user.has_group(group) for group in attachment._get_mimetype_exempt_groups()
+                    )
+                    if not mimetype_exempt:
+                        request.env['ir.ui.view'].sudo(False).check_access('write')
                     attachment.with_user(SUPERUSER_ID).mimetype = fields['mimetype']
             return attachment
 
@@ -675,6 +677,8 @@ class HTML_Editor(Controller):
 
     @route(["/web_editor/generate_text", "/html_editor/generate_text"], type="jsonrpc", auth="user")
     def generate_text(self, prompt, conversation_history):
+        if not request.env.user._is_internal():
+            raise AccessError(_("Only internal users can use AI text generation."))
         try:
             IrConfigParameter = request.env['ir.config_parameter'].sudo()
             olg_api_endpoint = IrConfigParameter.get_str('html_editor.olg_api_endpoint') or DEFAULT_OLG_ENDPOINT
@@ -731,9 +735,14 @@ class HTML_Editor(Controller):
             document.check_field_access(field, 'read')
             document.check_field_access(field, 'write')
 
-        channel = (request.db, 'editor_collaboration', model_name, field_name, int(res_id))
-        bus_data.update({'model_name': model_name, 'field_name': field_name, 'res_id': res_id})
-        request.env['bus.bus']._sendone(channel, 'editor_collaboration', bus_data)
+        base_channel = (request.db, 'editor_collaboration', model_name, field_name, int(res_id))
+        for data in bus_data if isinstance(bus_data, list) else [bus_data]:
+            data.update({'model_name': model_name, 'field_name': field_name, 'res_id': res_id})
+            if to_peer_id := data.get('toPeerId'):
+                channel = (*base_channel, str(to_peer_id))
+            else:
+                channel = base_channel
+            request.env['bus.bus']._sendone(channel, 'editor_collaboration', data)
 
     @route('/html_editor/link_preview_external', type="jsonrpc", auth="public", methods=['POST'])
     def link_preview_metadata(self, preview_url):
@@ -785,14 +794,16 @@ class HTML_Editor(Controller):
 
             record = model.browse(record_id)
 
-            result = {}
-            if 'description' in record:
-                result['description'] = html.fromstring(record.description).text_content() if record.description else ""
+            description_field = 'description' if 'description' in record else None
+            name_field = 'link_preview_name' if 'link_preview_name' in record else 'display_name'
 
-            if 'link_preview_name' in record:
-                result['link_preview_name'] = record.link_preview_name
-            elif 'display_name' in record:
-                result['display_name'] = record.display_name
+            record.read([field for field in (description_field, name_field) if field])
+
+            result = {name_field: record[name_field]}
+
+            if description_field:
+                description = record[description_field]
+                result[description_field] = html.fromstring(description).text_content() if description else ""
 
             return result
         except (MissingError) as e:
@@ -812,7 +823,7 @@ class HTML_Editor(Controller):
         else:
             return {'error': response.status_code}
 
-    @route('/html_editor/icons_search', type='jsonrpc', auth='user', readonly=True)
+    @route('/html_editor/icons_search', type='jsonrpc', auth='user', replica=True)
     def icons_search(self, needle=''):
         """Search icons by name and tags.
 

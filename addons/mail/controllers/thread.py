@@ -1,7 +1,5 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
-from datetime import datetime
-
 from markupsafe import Markup
 from werkzeug.exceptions import NotFound
 
@@ -108,9 +106,12 @@ class ThreadController(StoreController):
 
     @mail_route("/mail/partner/from_email", methods=["POST"], type="jsonrpc", auth="user")
     def mail_thread_partner_from_email(self, thread_model, thread_id, emails):
+        thread = self._get_thread_with_access(thread_model, thread_id)
+        if not thread:
+            raise NotFound()
         partners = [
             {"id": partner.id, "name": partner.name, "email": partner.email}
-            for partner in request.env[thread_model].browse(thread_id)._partner_find_from_emails_single(
+            for partner in thread._partner_find_from_emails_single(
                 emails, no_create=not request.env.user.has_group("base.group_partner_manager")
             )
         ]
@@ -233,23 +234,16 @@ class ThreadController(StoreController):
         request.update_context(message_post_store=store)
         if context:
             request.update_context(**context)
-        canned_response_ids = tuple(cid for cid in kwargs.get('canned_response_ids', []) if isinstance(cid, int))
-        if canned_response_ids:
-            # Avoid serialization errors since last used update is not
-            # essential and should not block message post.
-            request.env.cr.execute("""
-                UPDATE mail_canned_response SET last_used=%(last_used)s
-                WHERE id IN (
-                    SELECT id from mail_canned_response WHERE id IN %(ids)s
-                    FOR NO KEY UPDATE SKIP LOCKED
-                )
-            """, {
-                'last_used': datetime.now(),
-                'ids': canned_response_ids,
-            })
+        request.env["mail.canned.response"]._update_last_used(kwargs.get("canned_response_ids", []))
         thread = self._get_thread_with_access_for_post(thread_model, thread_id, **kwargs)
         if not thread:
             raise NotFound()
+        user, guest = request.env["res.users"]._get_current_persona()
+        if thread_model == "discuss.channel":
+            if not user and not guest:
+                raise NotFound()
+            if thread.channel_type != "chat":
+                thread._find_or_create_member_for_self()
         if not self._get_thread_with_access(thread_model, thread_id, mode="write"):
             thread = thread.with_context(mail_post_autofollow_author_skip=True, mail_post_autofollow=False)
         # sudo: mail.thread - users can post on accessible threads

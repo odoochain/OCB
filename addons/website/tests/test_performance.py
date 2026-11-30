@@ -130,7 +130,7 @@ class TestStandardPerformance(UtilPerf):
         self.env.ref('base.user_admin').sudo().website_published = False
         user_id = self.ref('base.user_admin')
         url = f'/web/image/res.users/{user_id}/image_256'
-        self.assertEqual(self._get_url_hot_query(url), 5)
+        self.assertEqual(self._get_url_hot_query(url), 4)
 
     @mute_logger('odoo.http')
     def test_11_perf_sql_img_controller(self):
@@ -150,19 +150,14 @@ class TestStandardPerformance(UtilPerf):
         website_id = self.ref('base.default_website')
         url = f'/web/image/website/{website_id}/favicon'
         select_tables_perf = {
-            'website': 1,
-            # 1. `_find_record()` performs an access right check through
-            #    `exists()` which perform a request on the website.
-            # 2. `_get_stream_from` ends up reading the requested record to
-            #    give a name to the file (downloaded_name)
+            # `_get_stream_from` reads its name, both from the cached data.
+            # `_record_to_stream()` reads the favicon attachment.
             'ir_attachment': 1,
-            # 1. `_record_to_stream()` does a `search()`..
-            # 2. ..followed by a `_read()`
         }
-        self._check_url_hot_query(url, 2, select_tables_perf)
+        self._check_url_hot_query(url, 1, select_tables_perf)
 
         self.authenticate('portal', 'portal')
-        self._check_url_hot_query(url, 2, select_tables_perf)
+        self._check_url_hot_query(url, 1, select_tables_perf)
 
 
 class TestWebsitePerformanceCommon(UtilPerf):
@@ -170,6 +165,15 @@ class TestWebsitePerformanceCommon(UtilPerf):
     def setUp(self):
         super().setUp()
         self.page, self.menu = self._create_page_with_menu('/sql_page')
+        # use a footer without social media
+        self.env['website.assets'].make_scss_customization(
+            '/website/static/src/scss/options/user_values.scss',
+            {"'footer-template'": 'call_to_action'},
+        )
+        for key in ['website.template_footer_call_to_action']:
+            self.env.ref(key).active = True
+        for key in ['website.footer_custom', 'website.footer_copyright_content_width_fluid', 'website.footer_copyright_content_width_small']:
+            self.env.ref(key).active = False
 
     def _create_page_with_menu(self, url):
         name = url[1:]

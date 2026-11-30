@@ -16,10 +16,11 @@ import {
     t,
 } from "@odoo/owl";
 import { loadBundle } from "@web/core/assets";
-import { location, browser } from "@web/core/browser/browser";
+import { location } from "@web/core/browser/browser";
 import { isBrowserChrome, isBrowserMicrosoftEdge } from "@web/core/browser/feature_detection";
 import { router } from "@web/core/browser/router";
 import { DebugModePlugin } from "@web/core/debug_mode_plugin";
+import { OfflinePlugin } from "@web/core/offline/offline_plugin";
 import { getActiveHotkey } from "@web/core/hotkeys/hotkey_utils";
 import { _t } from "@web/core/l10n/translation";
 import { LazyComponent } from "@web/core/lazy_component";
@@ -68,6 +69,7 @@ export class WebsiteBuilderClientAction extends Component {
     }
 
     debugMode = usePlugin(DebugModePlugin);
+    offlinePlugin = usePlugin(OfflinePlugin);
 
     setup() {
         this.reloadContext = null;
@@ -86,6 +88,9 @@ export class WebsiteBuilderClientAction extends Component {
         this.websiteContent = signal.ref();
         this.builderSidebarRef = signal.ref();
         this.cleanups = [];
+
+        this.isRestored = this.props.action.jsId === this.websiteService.actionJsId;
+        this.websiteService.actionJsId = this.props.action.jsId;
 
         this.snippetsTemplate = "website.snippets";
 
@@ -117,6 +122,7 @@ export class WebsiteBuilderClientAction extends Component {
         this.overlayRef = signal.ref();
         this.localOverlayContainerKey = uniqueId("website");
         this.websitePreviewRef = signal.ref();
+        this.iframeContainerRef = signal.ref();
 
         onWillStart(async () => {
             const updateWebsiteId = (websiteId) => {
@@ -172,6 +178,32 @@ export class WebsiteBuilderClientAction extends Component {
             websiteSystrayRegistry.remove("website.WebsiteSystrayItem");
             this.websiteService.currentWebsiteId = null;
             websiteSystrayRegistry.trigger("EDIT-WEBSITE");
+        });
+
+        let isFrozenOffline = false;
+        let isDestroyed = false;
+        useEffect(() => {
+            if (isDestroyed) {
+                return;
+            }
+            const freeze = this.offlinePlugin.isOffline() && this.state.isEditing;
+            if (freeze === isFrozenOffline) {
+                return;
+            }
+            isFrozenOffline = freeze;
+            if (freeze) {
+                this.blockIframe();
+                this.ui.block();
+            } else {
+                this.unblockIframe();
+                this.ui.unblock();
+            }
+        });
+        onWillDestroy(() => {
+            isDestroyed = true;
+            if (isFrozenOffline) {
+                this.ui.unblock();
+            }
         });
 
         useEffect(() => {
@@ -432,6 +464,7 @@ export class WebsiteBuilderClientAction extends Component {
         this.addWelcomeMessage();
         this.websiteService.hideLoader();
         this.lastPageURL = iframe.contentWindow.location.href;
+        this.websiteService.lastUrl = this.lastPageURL;
 
         if (this.websiteService.isNavigatingToAnotherPage) {
             this.websiteService.isNavigatingToAnotherPage.resolve();
@@ -522,7 +555,9 @@ export class WebsiteBuilderClientAction extends Component {
     }
 
     get path() {
-        let path = this.props.path || router.current.path;
+        let path = this.isRestored
+            ? this.websiteService.lastUrl
+            : this.props.path || router.current.path;
         if (path) {
             const url = new URL(path, window.location.origin);
             if (isTopWindowURL(url)) {
@@ -572,6 +607,7 @@ export class WebsiteBuilderClientAction extends Component {
 
     async reloadEditor(url, reloadContext) {
         this.reloadContext = reloadContext || null;
+        this.newInstalledModule = undefined;
         await this.reloadIframe(this.state.isEditing, url);
         // Disable the current instance of the builder and trigger a new
         // instance of it with `t-key`
@@ -581,11 +617,25 @@ export class WebsiteBuilderClientAction extends Component {
 
     async closeEditor(reloadIframe = true) {
         this.reloadContext = null;
+        // Don't reopen the snippet dialog on the next builder mount.
+        this.newInstalledModule = undefined;
         const isEditing = false;
         this.state.isEditing = isEditing;
         this.addSystrayItems();
         if (reloadIframe) {
             await this.reloadIframe(isEditing);
+            // Pop the builder's guard entry only once the iframe has reloaded:
+            // Firefox keeps a stale entry if it is popped during the reload.
+            if (history.state?.skipRouteChange) {
+                router.skipLoad = true;
+                const popped = new Promise((resolve) =>
+                    window.addEventListener("popstate", resolve, { once: true })
+                );
+                history.back();
+                await popped;
+                // The reloaded iframe URL was written on the guard entry.
+                this.replaceBrowserUrl();
+            }
         }
     }
 
@@ -595,13 +645,20 @@ export class WebsiteBuilderClientAction extends Component {
         this.setIframeLoaded();
         this.websiteService.websiteRootInstance = undefined;
         if (url) {
-            const urlObj = new URL(url, this.websiteContent().contentWindow.location);
+            const baseUrl = new URL(this.websiteContent().contentWindow.location);
+            const urlObj = new URL(url, baseUrl);
             const pathSegments = urlObj.pathname.split("/").map(encodeURIComponent);
             const encodedPath = pathSegments.join("/");
-            this.websiteContent().contentWindow.location.href = new URL(
-                encodedPath,
-                this.websiteContent().contentWindow.location
-            );
+            const newUrl = new URL(encodedPath, baseUrl);
+            if (newUrl.origin !== baseUrl.origin) {
+                console.error("Tried to change the iframe's origin. Reloading instead");
+                this.websiteContent().contentWindow.location.reload();
+            } else {
+                if (history.state?.skipRouteChange) {
+                    history.pushState({}, "", newUrl);
+                }
+                this.websiteContent().contentWindow.location.href = newUrl;
+            }
         } else {
             this.websiteContent().contentWindow.location.reload();
         }
@@ -725,6 +782,7 @@ export class WebsiteBuilderClientAction extends Component {
 
     toggleIsMobile(isMobile) {
         this.websitePreviewRef()?.classList.toggle("o_is_mobile", isMobile);
+        this.iframeContainerRef()?.classList.toggle("o_mobile_phone", isMobile);
         this.websiteContent()?.contentDocument.documentElement.classList.toggle(
             "o_is_mobile",
             isMobile
@@ -732,12 +790,12 @@ export class WebsiteBuilderClientAction extends Component {
     }
 
     get aceEditorWidth() {
-        const storedWidth = browser.localStorage.getItem("ace_editor_width");
+        const storedWidth = localStorage.getItem("ace_editor_width");
         return storedWidth ? parseInt(storedWidth) : 720;
     }
 
     onResourceEditorResize(width) {
-        browser.localStorage.setItem("ace_editor_width", width);
+        localStorage.setItem("ace_editor_width", width);
     }
 
     get translation() {

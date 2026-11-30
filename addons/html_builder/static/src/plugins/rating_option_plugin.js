@@ -6,7 +6,7 @@ import { clamp } from "@web/core/utils/numbers";
 
 export class RatingOptionPlugin extends Plugin {
     static id = "ratingOption";
-    static dependencies = ["history", "media"];
+    static dependencies = ["history", "media", "builderActions"];
     /** @type {import("plugins").BuilderResources} */
     resources = {
         so_content_addition_selectors: [".s_rating"],
@@ -17,15 +17,36 @@ export class RatingOptionPlugin extends Plugin {
             TotalIconsNumberAction,
         },
     };
+
+    setup() {
+        // Update the score by clicking directly on the icons
+        this.addDomListener(this.editable, "click", (ev) => {
+            const clickedIconEl = ev.target.closest(".s_rating_icons i");
+            if (clickedIconEl) {
+                this.onRatingClick(clickedIconEl);
+            }
+        });
+    }
+
+    onRatingClick(clickedIconEl) {
+        const ratingEl = clickedIconEl.closest(".s_rating");
+        const clickedScore = [...getAllIcons(ratingEl)].indexOf(clickedIconEl) + 1;
+        // Clicking the icon of the current score sets the score to 0
+        const newScore = clickedScore === getActiveIcons(ratingEl).length ? 0 : clickedScore;
+        this.dependencies.builderActions.applyAction("activeIconsNumber", {
+            editingElement: ratingEl,
+            value: newScore,
+        });
+    }
 }
 
 export class SetIconsAction extends BuilderAction {
     static id = "setIcons";
     apply({ editingElement, params: { mainParam: iconParam } }) {
         editingElement.dataset.ratingIcon = iconParam;
-        renderIcons(editingElement);
         delete editingElement.dataset.activeCustomIcon;
         delete editingElement.dataset.inactiveCustomIcon;
+        renderIcons(editingElement);
     }
     isApplied({ editingElement, params: { mainParam: iconParam } }) {
         return getIconType(editingElement) === iconParam;
@@ -116,7 +137,10 @@ function createIcons({ editingElement, nbActiveIcons, nbTotalIcons }) {
     [...iconEls].forEach((iconEl) => iconEl.remove());
     for (let i = 0; i < nbTotalIcons; i++) {
         const targetEl = i < nbActiveIcons ? activeIconEl : inactiveIconEl;
-        targetEl.appendChild(document.createElement("i"));
+        const starEl = document.createElement("i");
+        starEl.role = "presentation";
+        starEl.setAttribute("aria-hidden", "true");
+        targetEl.appendChild(starEl);
         targetEl.appendChild(document.createTextNode(" "));
     }
     renderIcons(editingElement);
@@ -150,14 +174,17 @@ function getInactiveIcons(editingElement) {
 }
 function renderIcons(editingElement) {
     const iconType = getIconType(editingElement);
+    const activeIconName = getActiveCustomIcons(editingElement) || iconType;
+    const inactiveIconName = getInactiveCustomIcons(editingElement) || iconType;
+
     const activeIconEls = getActiveIcons(editingElement);
     const inactiveIconEls = getInactiveIcons(editingElement);
     activeIconEls.forEach((activeIconEl) => {
         activeIconEl.className = "oi oi-filled";
-        activeIconEl.dataset.icon = iconType;
+        activeIconEl.dataset.icon = activeIconName;
     });
     inactiveIconEls.forEach((inactiveIconEl) => {
         inactiveIconEl.className = "oi";
-        inactiveIconEl.dataset.icon = iconType;
+        inactiveIconEl.dataset.icon = inactiveIconName;
     });
 }

@@ -18,7 +18,7 @@ class SaleOrder(models.Model):
         readonly=False,
         check_company=True,
         index="btree_not_null",
-        domain="""[
+        ui_domain="""[
             ('template_type', '=', 'quotation'),
             '|',
             ('company_id', '=', False),
@@ -145,6 +145,12 @@ class SaleOrder(models.Model):
 
         return new_template.get_record_default_action()
 
+    def _get_order_creation_context(self):
+        context = super()._get_order_creation_context()
+        if default_template_id := self.env.context.get('default_sale_order_template_id'):
+            context['default_sale_order_template_id'] = default_template_id
+        return context
+
     # === TOOLING METHODS ===#
 
     def _prepare_template_order_values(self):
@@ -164,6 +170,7 @@ class SaleOrder(models.Model):
         return {
             "name": self.env._("Template from %s", self.name),
             "company_id": self.company_id.id,
+            "currency_id": self.currency_id.id,
             "journal_id": self.journal_id.id,
             "note": self.note,
             "require_signature": self.require_signature,

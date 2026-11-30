@@ -1,6 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import os
@@ -12,7 +13,8 @@ from PIL import Image
 
 from odoo.api import SUPERUSER_ID
 from odoo.exceptions import AccessError, ValidationError
-from odoo.tests import tagged
+from odoo.fields import Domain
+from odoo.tests import new_test_user, tagged
 from odoo.tools import BinaryBytes, file_open, file_path, mute_logger
 from odoo.tools.image import image_apply_opt
 
@@ -100,6 +102,19 @@ class TestIrAttachment(TransactionCaseWithUserDemo):
 
         a2_fn = os.path.join(self.filestore, a2_store_fname2)
         self.assertTrue(os.path.isfile(a2_fn))
+
+    def test_06_create_with_reused_values(self):
+        vals_list = [
+            {'name': 'blob1', 'raw': self.blob1_v},
+            {'name': 'blob2', 'raw': self.blob2_v},
+        ]
+
+        for _ in range(2):
+            attachments = self.Attachment.create(vals_list)
+            self.assertEqual(
+                [attachment.raw.content for attachment in attachments],
+                [self.blob1, self.blob2],
+            )
 
     def test_07_write_mimetype(self):
         """
@@ -285,6 +300,46 @@ class TestIrAttachment(TransactionCaseWithUserDemo):
             )
             self.assertTrue(a.raw.size, "No bytes written")
 
+    def test_16_upload_stream_without_hardlink(self):
+        """ A stream without a path is copied to the filestore when the file-system doesn't
+        support hardlinks: the copy must have the content of the stream, not be empty. """
+        data = b'\xff\xd8\xff' + b'a' * 4096
+        with (
+            patch(
+                "odoo.addons.base.models.ir_attachment.IrAttachment._index",
+                new=lambda *args, **kwargs: None,
+            ),
+            patch(
+                "odoo.addons.base.models.ir_attachment.os.link",
+                side_effect=OSError(errno.ENOTSUP, "no hardlinks"),
+            ),
+        ):
+            attachment = self.env['ir.attachment']._upload_file(io.BytesIO(data), {'name': 'stream.bin'})
+        self.assertEqual(attachment.raw.content, data)
+
+    def test_16_create_unique_only_reuses_writable_attachments(self):
+        """ create_unique() must not return an attachment the current user cannot write, as
+        callers link new attachments to it (e.g. the resized variants of an uploaded image).
+        """
+        user_other = new_test_user(self.env, login='other_user', groups='base.group_user')
+        vals = {'name': 'image.webp', 'raw': self.blob1_v, 'mimetype': 'image/webp'}
+        # attachment of another user, not linked to any record (like an image variant)
+        attachment_other = self.Attachment.with_user(user_other).create({**vals, 'public': True})
+
+        Attachment = self.Attachment.with_user(self.user_demo)
+        attachments = Attachment.create_unique([vals])
+        self.assertNotIn(attachment_other, attachments)
+        # a variant can be linked to the returned attachment, as the image field does
+        Attachment.create({
+            'name': 'image.jpg',
+            'raw': self.blob2_v,
+            'mimetype': 'image/jpeg',
+            'res_model': 'ir.attachment',
+            'res_id': attachments[0].id,
+        })
+        # the attachments of the current user are still reused
+        self.assertEqual(Attachment.create_unique([vals]), attachments)
+
     def test_16_from_file_takes_little_memory(self):
         # The biggest file we reliably have is "i18n/base.pot" which is
         # only 1.3MiB. We use tracemalloc to make sure _upload_file uses
@@ -348,7 +403,7 @@ class TestIrAttachment(TransactionCaseWithUserDemo):
             "new text index must be more memory efficient")
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestPermissions(TransactionCaseWithUserDemo):
     def setUp(self):
         super().setUp()
@@ -492,6 +547,25 @@ class TestPermissions(TransactionCaseWithUserDemo):
         with self.assertRaises(AccessError):
             attachment.raw
 
+    def test_search_res_access(self):
+        self.rule.for_read = True
+        self.attachment.invalidate_recordset()
+        assert not self.attachment.has_access('read')
+
+        # prevent search access on record
+        assert self.attachment.sudo().name == 'attach'
+        self.assertFalse(self.attachment.search([('name', '=', 'attach'), ('id', '>=', self.attachment.id)]))
+        self.assertEqual(self.attachment.sudo().search([('name', '=', 'attach'), ('id', '>=', self.attachment.id)]), self.attachment)
+
+        # need to patch it to inject a search_domain and avoid getting all records
+        res_access_orig = self.registry['ir.attachment']._search_res_access
+
+        def res_access_mock(model, *a):
+            return res_access_orig(model.with_context(search_domain=Domain('id', '=', self.attachment.id)), *a)
+
+        with patch.object(self.registry['ir.attachment'], '_search_res_access', res_access_mock):
+            self.assertFalse(self.attachment.sudo().search([('name', '=', 'attach'), ('id', '>=', self.attachment.id), ('res_access_read', '=', True)]))
+
     def test_with_write_permissions(self):
         """With write permissions to the linked record, attachment can be
         created, updated, or deleted (or copied).
@@ -548,6 +622,15 @@ class TestPermissions(TransactionCaseWithUserDemo):
         # /proc is not writeable, check if we have an error raised
         with patch.object(IrAttachment, '_full_path', lambda self, path: '/proc/dummy_test'), self.assertRaises(OSError):
             self.env['ir.attachment']._file_write('test', io.BytesIO(b'test'))
+
+    def test_write_chmod_permission_error(self):
+        # On filesystems such as CIFS/SMB mounts, fchmod/chmod can raise PermissionError
+        # (operation not permitted) when ownership is fixed at mount time.
+        # Ensure _file_write gracefully continues without failing.
+        with patch('os.fchmod', side_effect=PermissionError(1, 'Operation not permitted')), \
+             patch('os.chmod', side_effect=PermissionError(1, 'Operation not permitted')):
+            attachment = self.env['ir.attachment'].create({'name': 'cifs_test.txt', 'raw': b'test cifs content'})
+            self.assertEqual(attachment.raw.content, b'test cifs content')
 
     def test_write_create_url_binary_attachment(self):
         with self.assertRaisesRegex(ValidationError, r"Sorry, you are not allowed to write on this document"):

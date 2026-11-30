@@ -4,7 +4,6 @@ import {
     onMounted,
     onWillDestroy,
     signal,
-    status,
     t,
     useEffect,
     useProps,
@@ -70,6 +69,7 @@ export const dropdownProps = {
         .optional(),
 
     disabled: t.boolean().optional(false),
+    closeParents: t.boolean().optional(true),
     holdOnHover: t.boolean().optional(false),
     focusToggleOnClosed: t.boolean().optional(true),
 
@@ -112,7 +112,9 @@ export class Dropdown extends Component {
 
     setup() {
         this.state = this.props.state || useDropdownState();
-        this.nesting = useDropdownNesting(this.state);
+        this.nesting = useDropdownNesting(this.state, {
+            shouldCloseParents: () => this.props.closeParents,
+        });
         this.group = useDropdownGroup(this.state);
 
         this.navigation = useNavigation(this.menuRef, {
@@ -164,20 +166,23 @@ export class Dropdown extends Component {
         }
         this.popover = usePopover(DropdownPopover, options);
 
-        let mounted = false;
+        this.isMounted = false;
         onMounted(() => {
-            mounted = true;
+            this.isMounted = true;
             this.onStateChanged(this.state);
         });
         onWillDestroy(
             immediateEffect(() => {
-                if (!mounted) {
+                if (!this.isMounted) {
                     this.state.isOpen; // subscribe to signal
                     return;
                 }
                 this.onStateChanged(this.state);
             })
         );
+        onWillDestroy(() => {
+            this.isMounted = false;
+        });
 
         useLayoutEffect(
             (target) => this.setTargetElement(target),
@@ -205,7 +210,7 @@ export class Dropdown extends Component {
 
     /** @type {HTMLElement|null} */
     get target() {
-        if (status(this) !== "mounted") {
+        if (!this.isMounted) {
             return null;
         }
         const target = getFirstElementOfNode(this.__owl__.bdom);
@@ -342,7 +347,7 @@ export class Dropdown extends Component {
     }
 
     openPopover() {
-        if (this.popover.isOpen || status(this) !== "mounted") {
+        if (this.popover.isOpen || !this.isMounted) {
             return;
         }
         if (!this.target || !this.target.isConnected) {
@@ -356,6 +361,7 @@ export class Dropdown extends Component {
             onClosed: () => this.onClosed(),
             items: this.props.items,
             slots: this.props.slots,
+            nesting: this.nesting.current,
         };
         this.popover.open(this.target, props);
     }

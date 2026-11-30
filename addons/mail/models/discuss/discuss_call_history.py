@@ -19,9 +19,9 @@ class DiscussCallHistory(models.Model):
     has_recording = fields.Boolean(compute="_compute_recording_media")
     has_audio = fields.Boolean(compute="_compute_recording_media")
     has_video = fields.Boolean(compute="_compute_recording_media")
-    start_dt = fields.Datetime(index=True, required=True)
-    end_dt = fields.Datetime()
-    start_call_message_id = fields.Many2one("mail.message", index=True)
+    start_dt = fields.Datetime(string="Start Date", index=True, required=True)
+    end_dt = fields.Datetime(string="End Date")
+    start_call_message_id = fields.Many2one("mail.message")
 
     _channel_id_not_null_constraint = models.Constraint(
         "CHECK (channel_id IS NOT NULL)", "Call history must have a channel"
@@ -80,8 +80,8 @@ class DiscussCallHistory(models.Model):
                 call_history,
                 lambda res: (
                     res.one("channel_id", []),
-                    res.attr("has_audio"),
-                    res.attr("has_recording"),
-                    res.attr("has_video"),
+                    res.attr("has_audio", version=False),
+                    res.attr("has_recording", version=False),
+                    res.attr("has_video", version=False),
                 ),
             )

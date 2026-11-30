@@ -1,13 +1,12 @@
 import {
-    click,
-    contains,
+    actionPanel,
     defineMailModels,
     openDiscuss,
     start,
     startServer,
 } from "@mail/../tests/mail_test_helpers";
-import { describe, test } from "@odoo/hoot";
-import { Command, serverState, withUser } from "@web/../tests/web_test_helpers";
+import { describe, test, waitFor, waitForNone } from "@odoo/hoot";
+import { Command, contains, serverState, withUser } from "@web/../tests/web_test_helpers";
 
 describe.current.tags("desktop");
 defineMailModels();
@@ -34,10 +33,10 @@ test("Opening Pinned Messages Panel twice from notification only needs one click
     );
     await start();
     await openDiscuss(channelId);
-    await click("a[data-oe-type='pin-menu']");
-    await contains(".o-discuss-PinnedMessagesPanel");
-    await click("a[data-oe-type='pin-menu']");
-    await contains(".o-discuss-PinnedMessagesPanel");
-    await click("button[name='pinned-messages'].active");
-    await contains(".o-discuss-PinnedMessagesPanel", { count: 0 });
+    await contains("a[data-oe-type='pin-menu']:count(1)").click();
+    await waitFor(`${actionPanel("Pinned Messages")}:count(1)`);
+    await contains("a[data-oe-type='pin-menu']:count(1)").click();
+    await waitFor(`${actionPanel("Pinned Messages")}:count(1)`);
+    await contains("button[name='pinned-messages'].active:count(1)").click();
+    await waitForNone(actionPanel("Pinned Messages"));
 });

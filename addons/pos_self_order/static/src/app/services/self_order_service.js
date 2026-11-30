@@ -17,7 +17,7 @@ import {
     orderUsageUTCtoLocalUtil,
     getTimeUtil,
 } from "@point_of_sale/utils";
-import { getOrderLineValues } from "./card_utils";
+import { getOrderLineValues, getBestMatchingVariant } from "./card_utils";
 import { initLNA } from "@point_of_sale/app/utils/init_lna";
 import { SnoozeTracker } from "@point_of_sale/app/models/utils/snooze_tracker";
 import { InfoPopup } from "@pos_self_order/app/components/info_popup/info_popup";
@@ -117,6 +117,7 @@ export class SelfOrder {
             if (hasNewProducts) {
                 this.initProducts();
             }
+            this.availableCategories = this.getAvailableCategories();
         });
         if (this.config.self_ordering_mode === "kiosk") {
             this.data.connectWebSocket("STATUS", ({ status }) => {
@@ -128,8 +129,19 @@ export class SelfOrder {
                     window.location.reload();
                 }
             });
+            this.data.connectWebSocket("CONFIG_UPDATED", ({ write_date }) => {
+                if (write_date > this.config.raw.write_date && !session.test_mode) {
+                    window.location.reload();
+                }
+            });
             this.data.connectWebSocket("PAYMENT_STATUS", ({ payment_result, data }) => {
                 if (payment_result === "Success") {
+                    const [orderData] = data["pos.order"];
+                    const localOrder = this.models["pos.order"].get(orderData.id);
+                    if (!localOrder) {
+                        return;
+                    }
+                    orderData.partner_id = localOrder?.raw.partner_id || false;
                     this.models.connectNewData(data);
                     const order = this.models["pos.order"].find(
                         (o) => o.access_token === data["pos.order"][0].access_token
@@ -227,8 +239,10 @@ export class SelfOrder {
         let now = luxon.DateTime.now();
         now = now.hour + now.minute / 60;
         const availableCategories = this.productCategories
-            .filter(
-                (c) => this.productByCategIds[c.id]?.length > 0 || c.associatedProducts?.length > 0
+            .filter((c) =>
+                (c.associatedProducts || this.productByCategIds[c.id] || []).some(
+                    (p) => p.self_order_available
+                )
             )
             .sort((a, b) => a.sequence - b.sequence);
         return availableCategories.filter((c) => {
@@ -248,7 +262,26 @@ export class SelfOrder {
     }
     computeAvailableCategories() {
         this.availableCategories = this.getAvailableCategories();
-        this.currentCategory = this.availableCategories[0];
+        if (!this.isCategoryAvailable(this.currentCategory?.id)) {
+            this.currentCategory = this.availableCategories[0];
+        }
+    }
+
+    get topCategories() {
+        const topCategories = [];
+        for (const category of this.availableCategories) {
+            let topCategory = category;
+            for (const parent of category.allParents || []) {
+                if (!parent.self_order_available) {
+                    break;
+                }
+                topCategory = parent;
+            }
+            if (!topCategories.includes(topCategory)) {
+                topCategories.push(topCategory);
+            }
+        }
+        return topCategories.sort((a, b) => a.sequence - b.sequence);
     }
 
     isCategoryAvailable(categId) {
@@ -425,14 +458,17 @@ export class SelfOrder {
         if (!this.kioskMode) {
             return;
         }
+        this.availableCategories = this.getAvailableCategories();
         this.currentCategory = this.availableCategories[0];
     }
 
-    hasPaymentMethod() {
-        return (
-            this.config.self_ordering_mode === "kiosk" &&
-            this.models["pos.payment.method"].filter((pm) => pm.type !== "cash").length > 0
+    get paymentMethods() {
+        return this.models["pos.payment.method"].filter(
+            (pm) => pm.type !== "cash" || pm.payment_provider
         );
+    }
+    hasPaymentMethod() {
+        return this.config.self_ordering_mode === "kiosk" && this.paymentMethods.length > 0;
     }
 
     async confirmOrder() {
@@ -553,9 +589,12 @@ export class SelfOrder {
     }
 
     initProducts() {
-        this.productCategories = this.config.limit_categories
+        const categories = this.config.limit_categories
             ? this.config.iface_available_categ_ids
             : this.models["pos.category"].getAll();
+        // Categories unavailable in self order are never displayed in the menu. Their products
+        // are still loaded so that they remain selectable as combo choices.
+        this.productCategories = categories.filter((c) => c.self_order_available);
         this.productByCategIds = this.models["product.template"].getAllBy("pos_categ_ids");
 
         const excludedProductTemplateIds = new Set(
@@ -819,27 +858,24 @@ export class SelfOrder {
         }
 
         try {
-            this.currentOrder.setOrderPrices();
+            order.setOrderPrices();
             const tableIdentifier = this.currentTableIdentifier;
-            let uuid = this.selectedOrderUuid;
             if (this.shouldUpdateLastOrderChange()) {
-                this.currentOrder.updateLastOrderChange();
+                order.updateLastOrderChange();
             }
             const data = await rpc(
                 `/pos-self-order/process-order/${this.config.self_ordering_mode}`,
                 {
-                    order: this.currentOrder.serializeForORM(),
+                    order: order.serializeForORM(),
                     access_token: this.access_token,
                     table_identifier: tableIdentifier, // Always trust URL one, is the one user scanned
                 }
             );
-            const result = this.models.connectNewData(data);
-            if (result["pos.order"][0].uuid !== this.selectedOrderUuid) {
-                this.orderTakeAwayState[result["pos.order"][0].uuid] =
-                    this.orderTakeAwayState[this.selectedOrderUuid];
-                delete this.orderTakeAwayState[this.selectedOrderUuid];
-                this.currentOrder.delete();
-                uuid = result["pos.order"][0].uuid;
+            const syncedOrder = this.models.connectNewData(data)["pos.order"][0];
+            if (syncedOrder.uuid !== order.uuid) {
+                this.orderTakeAwayState[syncedOrder.uuid] = this.orderTakeAwayState[order.uuid];
+                delete this.orderTakeAwayState[order.uuid];
+                order.delete();
             }
             this.data.debouncedSynchronizeLocalDataInIndexedDB();
 
@@ -847,10 +883,9 @@ export class SelfOrder {
                 this.selectedOrderUuid = null;
             }
 
-            this.currentOrder.recomputeChanges();
-            return this.models["pos.order"].getBy("uuid", uuid);
+            syncedOrder.recomputeChanges();
+            return syncedOrder;
         } catch (error) {
-            const order = this.models["pos.order"].getBy("uuid", this.selectedOrderUuid);
             this.handleErrorNotification(error, [order.access_token]);
             return false;
         }
@@ -1068,13 +1103,19 @@ export class SelfOrder {
         return webFormatCurrency(price, this.currency.id);
     }
 
+    // Used to override inside `pos_self_order_deposit`
+    skipCartVerification(_line) {
+        return false;
+    }
+
     verifyCart() {
         let result = true;
         const unavailableProducts = new Set();
+        this.availableCategories = this.getAvailableCategories();
 
         const deliveryProductId = this.currentOrder.preset_id?.delivery_product_id?.id;
         for (const line of this.currentOrder.unsentLines) {
-            if (line.combo_parent_id?.uuid) {
+            if (line.combo_parent_id?.uuid || this.skipCartVerification(line)) {
                 continue;
             }
             if (deliveryProductId && line.product_id?.id === deliveryProductId) {
@@ -1087,13 +1128,16 @@ export class SelfOrder {
                 : false;
 
             const wrongChild = line.combo_line_ids.find((l) => !l.product_id.self_order_available);
-            if (wrongChild || !line.product_id?.self_order_available) {
+            const lineAvailable =
+                line.product_id?.self_order_available &&
+                this.isProductAvailable(line.product_id.product_tmpl_id);
+            if (wrongChild || !lineAvailable) {
                 if (alreadySent) {
                     line.qty = alreadySent.qty;
                     line.customer_note = alreadySent.customer_note;
                     line.selected_attributes = alreadySent.selected_attributes;
                 } else {
-                    const productName = !line.product_id?.self_order_available
+                    const productName = !lineAvailable
                         ? line.product_id?.name
                         : wrongChild?.product_id?.name;
 
@@ -1128,7 +1172,7 @@ export class SelfOrder {
     getProductPriceInfo(productTemplate, product) {
         const order = this.currentOrder;
         const pricelist = order.preset_id?.pricelist_id || this.config.pricelist_id;
-        const productVariant = product || productTemplate.product_variant_ids[0];
+        const productVariant = product || getBestMatchingVariant(this.models, productTemplate, []);
         const price = productTemplate.getPrice(pricelist, 1, 0, false, productVariant);
         const taxesData = (productVariant || productTemplate).getTaxDetails({
             overridedValues: {
